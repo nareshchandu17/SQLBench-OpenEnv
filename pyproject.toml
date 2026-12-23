@@ -36,7 +36,7 @@ server = "server.app:main"
 
 [build-system]
 requires = ["setuptools>=69.0.0,<80.0.0", "wheel"]
-build-backend = "setuptools.buildmeta"
+build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["sql_query_env", "server", "benchmark"]

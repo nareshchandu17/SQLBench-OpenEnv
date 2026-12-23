@@ -33,9 +33,11 @@ COPY --chown=appuser:appuser auth.py database.py analytics.py \
     logging_config.py performance_monitor.py run_benchmark.py \
     generate_seed_data.py inference.py ./
 
-# Install dependencies and the package itself
+# Install dependencies and the package itself.
+# --no-build-isolation: requirements.txt already provides setuptools>=69,
+# and the isolated build env cannot import setuptools.buildmeta reliably.
 RUN pip install --no-cache-dir -r requirements.txt && \
-    pip install --no-cache-dir . && \
+    pip install --no-cache-dir --no-build-isolation . && \
     rm -rf /root/.cache/pip
 
 # Runtime directories owned by the non-root user
