@@ -69,11 +69,11 @@ class TestGradeResultMatch:
         agent = [{"name": "Alice", "manager": "NULL"}]
         assert grade_result_match(agent, expected, "SELECT name, manager FROM t") < 1.0
 
-    def test_numeric_string_comparison(self):
-        """Numeric strings should be normalized to floats for comparison."""
+    def test_numeric_string_not_coerced(self):
+        """Strict typing: numeric strings are NOT equal to numbers ("1" != 1)."""
         expected = [{"id": 1}, {"id": 2}]
         agent = [{"id": "1"}, {"id": "2"}]
-        assert grade_result_match(agent, expected, "SELECT id FROM t") == 1.0
+        assert grade_result_match(agent, expected, "SELECT id FROM t") < 1.0
 
     def test_column_order_with_order_by(self):
         """When ORDER BY is present, column order must match exactly."""
@@ -110,11 +110,13 @@ class TestGradeResultMatch:
         agent = [{"first_name": "Alice", "salary": 95000.0}]
         assert grade_result_match(agent, expected, "SELECT name, salary FROM t") < 1.0
 
-    def test_extra_column_fail_or_partial(self):
+    def test_extra_column_capped_low(self):
+        """Column-count mismatch caps score at 0.25 * column_f1 — no 0.7 partial credit."""
         expected = [{"name": "Alice"}]
         agent = [{"name": "Alice", "salary": 95000.0}]
         score = grade_result_match(agent, expected, "SELECT name FROM t")
-        assert score >= 0.7 and score < 1.0
+        # col_f1 = 2*1/(2+1) = 0.667 -> score = 0.25 * 0.667 ~= 0.167
+        assert score < 0.3
 
     def test_empty_vs_empty_pass(self):
         assert grade_result_match([], [], "SELECT * FROM t") == 1.0
@@ -156,57 +158,85 @@ class TestGradeEfficiency:
 
 class TestComputeTaskScore:
 
-    def test_execution_error_returns_near_zero(self):
-        score = compute_task_score(
-            agent_result=[],
-            expected_result=[{"name": "Alice"}],
-            error_message="syntax error near 'FORM'",
+    def test_execution_error_returns_zero(self):
+        grade = compute_task_score(
             query="SELECT name FORM employees",
-            task_difficulty="easy",
-            ground_truth_query="SELECT name FROM employees"
+            pred_cols=[],
+            pred_rows=[],
+            gt_query="SELECT name FROM employees",
+            gt_cols=["name"],
+            gt_rows=[["Alice"]],
+            error_message="syntax error near 'FORM'",
         )
-        assert score <= 0.1
+        assert grade["task_score"] == 0.0
+        assert grade["is_solved"] is False
+        assert grade["efficiency_score"] == 0.0
 
     def test_correct_result_returns_1(self):
-        rows = [{"name": "Alice"}]
-        score = compute_task_score(
-            agent_result=rows,
-            expected_result=rows,
-            error_message="",
+        grade = compute_task_score(
             query="SELECT name FROM employees",
-            task_difficulty="easy",
-            ground_truth_query="SELECT name FROM employees"
+            pred_cols=["name"],
+            pred_rows=[["Alice"]],
+            gt_query="SELECT name FROM employees",
+            gt_cols=["name"],
+            gt_rows=[["Alice"]],
+            error_message="",
         )
-        assert score == 1.0
+        assert grade["task_score"] == 1.0
+        assert grade["is_solved"] is True
 
     def test_score_in_range(self):
-        for agent, expected, err, diff in [
-            ([{"a": 1}], [{"a": 2}], "", "easy"),
-            ([], [{"a": 1}], "no such table: emp", "medium"),
-            ([{"a": 1}], [{"a": 1}], "", "hard"),
-        ]:
-            score = compute_task_score(agent, expected, err, "SELECT a FROM t", diff, "SELECT a FROM t")
-            assert 0.0 <= score <= 1.0, f"Score out of range: {score}"
+        cases = [
+            # (pred_cols, pred_rows, gt_cols, gt_rows, err)
+            (["a"], [[1]], ["a"], [[2]], ""),
+            (["a"], [[1]], ["a"], [[1]], "no such table: emp"),
+            (["a"], [[1]], ["a"], [[1]], ""),
+        ]
+        for p_cols, p_rows, g_cols, g_rows, err in cases:
+            grade = compute_task_score(
+                query="SELECT a FROM t",
+                pred_cols=p_cols,
+                pred_rows=p_rows,
+                gt_query="SELECT a FROM t",
+                gt_cols=g_cols,
+                gt_rows=g_rows,
+                error_message=err,
+            )
+            assert 0.0 <= grade["task_score"] <= 1.0, f"Score out of range: {grade}"
 
-    def test_hard_task_efficiency_bonus(self):
-        rows = [{"name": "Alice"}]
-        score_star = compute_task_score(
-            agent_result=rows,
-            expected_result=rows,
-            error_message="",
+    def test_efficiency_gated_on_solve(self):
+        """efficiency_score is nonzero only when result_score == 1.0."""
+        wrong = compute_task_score(
             query="SELECT * FROM employees",
-            task_difficulty="hard",
-            ground_truth_query="SELECT name FROM employees"
-        )
-        score_cols = compute_task_score(
-            agent_result=rows,
-            expected_result=rows,
+            pred_cols=["name"],
+            pred_rows=[["Bob"]],
+            gt_query="SELECT name FROM employees",
+            gt_cols=["name"],
+            gt_rows=[["Alice"]],
             error_message="",
-            query="SELECT name FROM employees",
-            task_difficulty="hard",
-            ground_truth_query="SELECT name FROM employees"
         )
-        assert score_cols >= score_star
+        assert wrong["is_solved"] is False
+        assert wrong["efficiency_score"] == 0.0
+
+        right_star = compute_task_score(
+            query="SELECT * FROM employees",
+            pred_cols=["name"],
+            pred_rows=[["Alice"]],
+            gt_query="SELECT name FROM employees",
+            gt_cols=["name"],
+            gt_rows=[["Alice"]],
+            error_message="",
+        )
+        right_cols = compute_task_score(
+            query="SELECT name FROM employees",
+            pred_cols=["name"],
+            pred_rows=[["Alice"]],
+            gt_query="SELECT name FROM employees",
+            gt_cols=["name"],
+            gt_rows=[["Alice"]],
+            error_message="",
+        )
+        assert right_star["efficiency_score"] < right_cols["efficiency_score"]
 
 
 # ── DatabaseManager integration ───────────────────────────────────────────────

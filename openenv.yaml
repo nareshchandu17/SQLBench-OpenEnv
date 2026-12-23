@@ -12,6 +12,9 @@ observation_space:
   type: object
   description: "Schema definition, broken query, error message, and step history"
   properties:
+    task_id:
+      type: string
+      description: "Current task identifier"
     schema_ddl:
       type: string
       description: "CREATE TABLE statements defining the database schema"
@@ -27,11 +30,17 @@ observation_space:
     step_count:
       type: integer
       description: "Number of steps taken in this episode"
+    max_steps:
+      type: integer
+      description: "Maximum steps allowed in this episode"
     previous_attempts:
       type: array
       items:
         type: string
       description: "List of previously submitted queries in this episode"
+    last_execution_result:
+      type: string
+      description: "First 5 rows of the last execution result, or null"
 
 action_space:
   type: object
@@ -46,11 +55,12 @@ reward_space:
   properties:
     value:
       type: number
-      minimum: -1.0
-      maximum: 1.0
+      minimum: -0.20
+      maximum: 1.20
+      description: "High-water-mark delta reward; progress telescopes to <= 1.0 per episode"
     breakdown:
       type: object
-      description: "Partial scores for result_match, column_match, row_count, efficiency_bonus, syntax_penalty"
+      description: "progress_delta, step_penalty, error_penalty, solve_bonus, efficiency_bonus, new_high_water_mark"
 
 tasks:
   - id: fix_syntax_simple

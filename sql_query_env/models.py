@@ -1,12 +1,7 @@
 from pydantic import BaseModel, Field
 from typing import List, Optional, Any
 
-class RewardBreakdown(BaseModel):
-    syntax_penalty: float = 0.0
-    result_match: float = 0.0
-    column_match: float = 0.0
-    row_count_match: float = 0.0
-    efficiency_bonus: float = 0.0
+from .reward import RewardBreakdown
 
 class SQLObservation(BaseModel):
     """

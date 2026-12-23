@@ -212,5 +212,24 @@ def is_query_safe(query: str) -> Tuple[bool, Optional[str]]:
     statements = sqlparse.parse(query)
     if len(statements) > 1:
         return False, "Multiple statements not permitted"
-    
+
     return True, None
+
+
+def is_security_block(query: str, error_message: str) -> bool:
+    """
+    Classify whether a failed query was blocked by the security layer
+    (unsafe/blocked query -> heavier penalty) versus an ordinary
+    SQL syntax/runtime error.
+    """
+    if not error_message:
+        return False
+    is_safe, _ = is_query_safe(query)
+    if not is_safe:
+        return True
+    err = error_message.lower()
+    return (
+        "not permitted" in err
+        or "not authorized" in err
+        or "dangerous" in err
+    )

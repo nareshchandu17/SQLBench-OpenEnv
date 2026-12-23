@@ -13,7 +13,8 @@ from .database import DatabaseManager
 from .models import SQLObservation, SQLAction, SQLReward, TaskState, PublicTaskState
 from .tasks import TASKS, TASK_INDEX
 from .reward import compute_step_reward
-from .graders import compute_task_score
+from .graders import compute_task_score_dicts
+from .security import is_security_block
 
 
 class SQLQueryEnv:
@@ -33,7 +34,7 @@ class SQLQueryEnv:
         self._db = DatabaseManager()
         self._rng = random.Random(seed)
         self._state: Optional[TaskState] = None
-        self._previous_best_score: float = 0.0
+        self._high_water_mark: float = 0.0
     
     # ── Public API (OpenEnv spec) ─────────────────────────────────────────────
     
@@ -93,7 +94,7 @@ class SQLQueryEnv:
             cumulative_reward=0.0,
             previous_attempts=[],
         )
-        self._previous_best_score = 0.0
+        self._high_water_mark = 0.0
         
         return self._make_observation(error_message="", last_result=None)
     
@@ -124,27 +125,37 @@ class SQLQueryEnv:
         agent_result, error_message = self._db.execute_query(action.query)
         if agent_result is None:
             agent_result = []
-        
-        # Compute reward
-        reward = compute_step_reward(
+
+        # State scoring: how close is THIS query to ground truth (strict, [0,1])
+        grade = compute_task_score_dicts(
             agent_result=agent_result,
             expected_result=s.expected_result,
             error_message=error_message or "",
             query=action.query,
-            previous_best_score=self._previous_best_score,
-            step_count=s.step_count,
-            max_steps=s.max_steps,
-            task_difficulty=TASK_INDEX[s.task_id]["difficulty"],
-            is_final_step=is_final,
             ground_truth_query=s.ground_truth_query,
         )
-        
-        # Update best score
-        if reward.breakdown.result_match > self._previous_best_score:
-            self._previous_best_score = reward.breakdown.result_match
-        
+
+        # Step reward: only net new progress past the high-water mark pays out
+        breakdown = compute_step_reward(
+            grade=grade,
+            prev_high_water_mark=self._high_water_mark,
+            is_security_violation=is_security_block(action.query, error_message or ""),
+            has_error=bool(error_message),
+            difficulty=TASK_INDEX[s.task_id]["difficulty"],
+        )
+        self._high_water_mark = breakdown.new_high_water_mark
+
+        solved = bool(grade["is_solved"])
+        done = solved or is_final
+        reward = SQLReward(
+            value=breakdown.total,
+            breakdown=breakdown,
+            done=done,
+            success=solved,
+        )
+
         # Update state
-        s.done = reward.done
+        s.done = done
         s.cumulative_reward += reward.value
         
         # Build next observation
@@ -157,15 +168,9 @@ class SQLQueryEnv:
             "task_id": s.task_id,
             "step": s.step_count,
             "cumulative_reward": s.cumulative_reward,
-            "episode_score": compute_task_score(
-                agent_result=agent_result,
-                expected_result=s.expected_result,
-                error_message=error_message or "",
-                query=action.query,
-                task_difficulty=TASK_INDEX[s.task_id]["difficulty"],
-                ground_truth_query=s.ground_truth_query,
-            ),
-            "solved": reward.success,
+            "episode_score": grade["result_score"],
+            "solved": solved,
+            "grade": grade,
         }
         
         # CRITICAL: Ensure ground truth is never exposed in info dict

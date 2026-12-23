@@ -64,7 +64,9 @@ def generate_employee_dept_data(rng: random.Random) -> str:
 
 def generate_ecommerce_data(rng: random.Random) -> str:
     sql = []
-    # 7 Tables: Users, Categories, Products, Orders, Order_Items, Reviews, Shipping
+    # 5 Tables: Users, Categories, Products, Orders, Order_Items
+    # (Categories/Products are distractor tables — the target query only
+    #  joins users -> orders -> order_items)
     for i in range(1, 101):
         sql.append(f"INSERT INTO users VALUES ({i}, 'user_{i}', 'user{i}@test.com', '2023-01-01');")
     
@@ -99,9 +101,9 @@ TASKS = [
             )
         """,
         "data_factory": generate_employee_data,
-        "broken_query": "SELECT name department, salary FROM employees WHERE department = 'Engineering'",
+        "broken_query": "SELECT name department salary FROM employees WHERE department = 'Engineering'",
         "ground_truth_query": "SELECT name, department, salary FROM employees WHERE department = 'Engineering'",
-        "expected_description": "Retrieve the name, department, and salary for all employees in the 'Engineering' department. The current query fails to return individual columns correctly.",
+        "expected_description": "Retrieve the name, department, and salary for all employees in the 'Engineering' department. The current query has a missing comma in the SELECT list and fails with a syntax error.",
     },
     {
         "id": "fix_table_name",

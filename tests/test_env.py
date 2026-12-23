@@ -317,17 +317,19 @@ class TestRewardStructure:
         env.reset(task_id=EASY_TASK)
         _, reward, _, _ = env.step(SQLAction(query="SELECT 1"))
         b = reward.breakdown
-        assert hasattr(b, "result_match")
-        assert hasattr(b, "syntax_penalty")
-        assert hasattr(b, "efficiency_bonus")
+        for field in (
+            "progress_delta", "step_penalty", "error_penalty",
+            "solve_bonus", "efficiency_bonus", "new_high_water_mark",
+        ):
+            assert hasattr(b, field), f"Missing breakdown field: {field}"
 
-    def test_syntax_penalty_on_broken_query(self):
+    def test_error_penalty_on_broken_query(self):
         env = SQLQueryEnv(seed=42)
         env.reset(task_id=EASY_TASK)
         _, reward, _, _ = env.step(SQLAction(query="@#$ NOT SQL"))
-        assert reward.breakdown.syntax_penalty < 0.0
+        assert reward.breakdown.error_penalty < 0.0
 
-    def test_result_match_on_correct_query(self):
+    def test_progress_delta_on_correct_query(self):
         env = SQLQueryEnv(seed=42)
         env.reset(task_id=EASY_TASK)
         correct = (
@@ -335,7 +337,7 @@ class TestRewardStructure:
             "FROM employees WHERE department = 'Engineering'"
         )
         _, reward, _, _ = env.step(SQLAction(query=correct))
-        assert reward.breakdown.result_match == 1.0
+        assert reward.breakdown.progress_delta == 1.0
 
     def test_success_flag_on_perfect_score(self):
         env = SQLQueryEnv(seed=42)

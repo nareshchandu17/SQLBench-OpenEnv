@@ -88,7 +88,7 @@ action = SQLAction(query="""
     SELECT c.customer_name, p.product, p.amount
     FROM customers c
     JOIN purchases p ON c.customer_id = p.customer_id
-    WHERE p.amount > 50
+    WHERE p.amount > 500
 """)
 
 obs, reward, done, info = env.step(action)
@@ -168,19 +168,21 @@ Full task descriptions, grader design, and design decisions in
 
 ## Reward function
 
-Computed at every step (not only at success):
+State scoring (`graders.py`) and step reward (`reward.py`) are strictly
+separated. The grader scores each query's result against ground truth in
+$[0, 1]$ using multiset row/column F1; the reward pays out **only net new
+progress** past a monotonic high-water mark:
 
 ```
-R = result_match × 0.70      # did you return the right rows?
-  + column_match  × 0.10     # did you select the right columns?
-  + row_count     × 0.05     # right number of rows, even if values wrong?
-  + efficiency    × 0.10     # hard tasks only — penalise SELECT * and deep nesting
-  + progress_delta           # improvement over your prior best this episode
-  + step_bonus               # small bonus for early solve, small penalty at timeout
-  + syntax_penalty           # -0.1 to -0.2 for execution failure
-
-Clipped to [-1.0, 1.0]
+R = (H_t - H_{t-1})     # progress delta — telescopes to <= 1.0 per episode
+  - 0.02                # per-step latency penalty
+  - 0.05 / 0.15         # SQL error / security-blocked query
+  + 0.10                # solve bonus (once, on exact correctness)
+  + <= 0.10             # efficiency bonus (solved medium/hard only)
 ```
+
+Because progress deltas telescope, repeating or oscillating queries earns
+zero progress — reward hacking is mathematically dominated by solving.
 
 ---
 

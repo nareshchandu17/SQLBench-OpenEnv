@@ -27,7 +27,7 @@ and receives graded feedback after each attempt.
 | `fix_join_logic` | medium | 8 | Wrong JOIN predicate column | 2 tables, FK relationship |
 | `fix_aggregate_logic` | medium | 8 | Wrong GROUP BY / HAVING column | 2 tables, aggregation |
 | `multi_constraint_query` | hard | 10 | Four simultaneous logic errors | 3 tables, subquery |
-| `ecommerce_supply_chain` | hard | 12 | Triple-join + aggregation filter | 4 tables, complex FK graph |
+| `ecommerce_supply_chain` | hard | 12 | Triple-join + aggregation filter | 5 tables, complex FK graph |
 
 ---
 
@@ -78,29 +78,25 @@ Sparse reward — only rewarding the final correct answer — collapses multi-st
 into a bandit problem. The agent has no signal about whether step 3 was closer than
 step 2, making it impossible for an RL training loop to credit intermediate progress.
 
-The step reward is:
+State scoring and step reward are strictly separated. The grader
+(`graders.py`) scores each query's result against ground truth in [0, 1]
+using multiset row/column F1 — a superset of the expected rows scores low,
+not high. The step reward (`reward.py`) then pays out **only net new
+progress** past a monotonic high-water mark:
 
 ```
-R = result_match × 0.70      # primary signal — did you get the right data?
-  + column_match  × 0.10     # secondary — did you select the right columns?
-  + row_count     × 0.05     # weak — right number of rows, even if values wrong?
-  + efficiency    × 0.10     # hard tasks only — penalise SELECT * and deep nesting
-  + progress_delta           # improvement over agent's prior best this episode
-  + step_bonus               # small bonus for early solve, small penalty at timeout
-  + syntax_penalty           # -0.1 to -0.2 for execution failure
-clipped to [-1.0, 1.0]
+R = (H_t - H_{t-1})     # progress delta — telescopes to <= 1.0 per episode
+  - 0.02                # per-step latency penalty
+  - 0.05 / 0.15         # SQL error / security-blocked query
+  + 0.10                # solve bonus (once, on exact correctness)
+  + <= 0.10             # efficiency bonus (solved medium/hard only)
 ```
 
-The 0.70 weight on `result_match` keeps it dominant — you cannot game the benchmark
-by writing queries that get partial column credit without actually solving the task.
-`progress_delta` is the key RL shaping term: it rewards any step where the agent's
-best result so far improves, even if it hasn't solved the task yet. This prevents the
-agent from learning to repeat a "safe" partial query that locks in some reward.
-
-The `step_bonus` is intentionally small (±0.1 at most) to avoid distorting the primary
-signal. A model that solves the task on step 5 should not score significantly worse
-than one that solves it on step 1 — the point is whether the model can repair SQL,
-not whether it guesses correctly on the first try.
+Because the progress deltas telescope across an episode, total progress
+reward is bounded by the best score ever achieved. Repeating a 0.90 query
+earns zero on steps 2+; oscillating between scores earns zero after the
+first peak. Reward hacking is mathematically dominated by solving the task
+on the earliest step.
 
 ### What I would change at scale
 
