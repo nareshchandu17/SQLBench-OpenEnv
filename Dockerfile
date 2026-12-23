@@ -31,7 +31,7 @@ COPY --chown=appuser:appuser server ./server
 COPY --chown=appuser:appuser benchmark ./benchmark
 COPY --chown=appuser:appuser auth.py database.py analytics.py \
     logging_config.py performance_monitor.py run_benchmark.py \
-    generate_seed_data.py inference.py benchmark.db ./
+    generate_seed_data.py inference.py ./
 
 # Install dependencies and the package itself.
 # --no-build-isolation: requirements.txt already provides setuptools>=69,
