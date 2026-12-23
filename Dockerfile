@@ -31,7 +31,7 @@ COPY --chown=appuser:appuser server ./server
 COPY --chown=appuser:appuser benchmark ./benchmark
 COPY --chown=appuser:appuser auth.py database.py analytics.py \
     logging_config.py performance_monitor.py run_benchmark.py \
-    generate_seed_data.py inference.py ./
+    generate_seed_data.py inference.py benchmark.db ./
 
 # Install dependencies and the package itself.
 # --no-build-isolation: requirements.txt already provides setuptools>=69,
@@ -40,8 +40,10 @@ RUN pip install --no-cache-dir -r requirements.txt && \
     pip install --no-cache-dir --no-build-isolation . && \
     rm -rf /root/.cache/pip
 
-# Runtime directories owned by the non-root user
-RUN mkdir -p /app/logs /app/benchmark_output && \
+# Runtime directories owned by the non-root user. /app itself must be
+# writable so SQLite can create/journal benchmark.db at runtime.
+RUN chown appuser:appuser /app && \
+    mkdir -p /app/logs /app/benchmark_output && \
     chown -R appuser:appuser /app/logs /app/benchmark_output
 
 USER appuser
