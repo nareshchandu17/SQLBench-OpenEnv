@@ -306,30 +306,31 @@ class TestDatabaseManager:
 
     def test_recursive_timeout(self):
         """Test that recursive CTE with infinite loop is terminated by timeout."""
-        # Should throw timeout error and NOT hang
+        # count(*) forces full materialization inside execute(), so the
+        # progress-handler timeout (not the row cap) is what fires.
         start = time.time()
         _, err = self.db.execute_query(
-            "WITH RECURSIVE r AS (SELECT 1 UNION ALL SELECT 1 FROM r) SELECT * FROM r",
+            "WITH RECURSIVE r AS (SELECT 1 UNION ALL SELECT 1 FROM r) SELECT count(*) FROM r",
             timeout_seconds=0.1  # 100ms timeout
         )
         elapsed = time.time() - start
-        
+
         # Should timeout within reasonable time (not hang)
         assert elapsed < 2.0, f"Query took {elapsed}s, should have timed out quickly"
         assert err is not None
         assert "timeout" in err.lower()
-    
+
     def test_recursive_timeout_actually_stops(self):
-        """Test that connection.interrupt() actually stops execution."""
+        """Test that the progress handler actually stops execution."""
         # This is an infinite recursive CTE - it would run forever without timeout
         start = time.time()
         _, err = self.db.execute_query(
-            "WITH RECURSIVE infinite AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM infinite WHERE n < 1000000) SELECT * FROM infinite",
+            "WITH RECURSIVE infinite AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM infinite WHERE n < 1000000) SELECT count(*) FROM infinite",
             timeout_seconds=0.1  # Very short timeout
         )
         elapsed = time.time() - start
-        
-        # Verify it terminated quickly (connection.interrupt() worked)
+
+        # Verify it terminated quickly (interrupt worked)
         assert elapsed < 1.0, f"Query took {elapsed}s, interrupt() should have stopped it"
         assert err is not None
         assert "timeout" in err.lower()

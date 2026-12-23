@@ -8,6 +8,9 @@ import time
 from typing import List, Dict, Optional, Tuple
 from .security import is_query_safe, create_sandbox_authorizer
 
+# Hard cap on returned rows — prevents memory exhaustion via huge result sets
+MAX_ROWS = 5000
+
 
 class DatabaseManager:
     """
@@ -33,18 +36,11 @@ class DatabaseManager:
         self._conn.row_factory = sqlite3.Row
         
         cursor = self._conn.cursor()
-        # Execute each statement (schema may have multiple CREATE TABLE)
-        for statement in schema_ddl.strip().split(";"):
-            stmt = statement.strip()
-            if stmt:
-                cursor.execute(stmt)
-        
-        # Seed with test data
-        for statement in seed_data_sql.strip().split(";"):
-            stmt = statement.strip()
-            if stmt:
-                cursor.execute(stmt)
-        
+        # executescript handles multi-statement DDL/DML correctly, including
+        # semicolons inside string literals (naive ';' splitting does not).
+        cursor.executescript(schema_ddl)
+        cursor.executescript(seed_data_sql)
+
         self._conn.commit()
     
     def execute_query(
@@ -76,20 +72,21 @@ class DatabaseManager:
         authorizer = create_sandbox_authorizer()
         
         # Layer 3: Real timeout with progress handler and connection.interrupt()
-        start_time = time.time()
+        # monotonic() is immune to wall-clock adjustments (NTP, DST).
+        start_time = time.monotonic()
         timeout_triggered = False
-        
+
         def progress_handler():
             """
             Progress handler called by SQLite every N virtual machine instructions.
-            Returns non-zero to interrupt execution.
+            Returns non-zero to interrupt execution — returning 1 is sufficient;
+            no explicit connection.interrupt() is needed (and calling it from
+            inside the handler is not guaranteed to be safe).
             """
             nonlocal timeout_triggered
-            if time.time() - start_time > timeout_seconds:
+            if time.monotonic() - start_time > timeout_seconds:
                 timeout_triggered = True
-                # Trigger interrupt to actually stop execution
-                self._conn.interrupt()
-                return 1  # Return non-zero to signal interrupt
+                return 1  # Interrupt execution
             return 0
 
         # Enable sandbox restrictions
@@ -100,7 +97,11 @@ class DatabaseManager:
         try:
             cursor = self._conn.cursor()
             cursor.execute(query)
-            rows = cursor.fetchall()
+            # Bounded fetch: ask for MAX_ROWS + 1 so we can detect overflow
+            # without materializing an unbounded result set.
+            rows = cursor.fetchmany(MAX_ROWS + 1)
+            if len(rows) > MAX_ROWS:
+                return None, f"Result set exceeds maximum of {MAX_ROWS} rows."
             # Convert Row objects to plain dicts
             result = [dict(row) for row in rows]
             return result, None

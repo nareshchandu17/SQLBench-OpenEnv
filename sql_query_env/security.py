@@ -29,20 +29,14 @@ DANGEROUS_STATEMENT_TYPES = {
     'DETACH',
 }
 
-# Dangerous PRAGMA operations
-DANGEROUS_PRAGMA = {
-    'schema_version',
-    'user_version',
-    'application_id',
-    'compile_options',
-    'wal_checkpoint',
-    'wal_autocheckpoint',
-    'synchronous',
-    'journal_mode',
-    'page_size',
-    'cache_size',
-    'temp_store',
-    'locking_mode',
+# Only these statement types may begin a query
+ALLOWED_FIRST_KEYWORDS = {"SELECT", "WITH"}
+
+# SQLite functions that enable memory abuse or extension loading
+BLOCKED_SQLITE_FUNCTIONS = {
+    "zeroblob",
+    "randomblob",
+    "load_extension",
 }
 
 
@@ -56,65 +50,80 @@ def is_whitespace_token(token) -> bool:
     return token.ttype in (T.Whitespace, T.Whitespace.Newline, T.Whitespace.Space)
 
 
+def _meaningful_tokens(statement) -> list:
+    """All non-whitespace, non-comment tokens in a parsed statement."""
+    return [
+        t for t in statement.flatten()
+        if not is_whitespace_token(t) and not is_comment_token(t)
+    ]
+
+
 def validate_sql_ast(query: str) -> Tuple[bool, Optional[str]]:
     """
-    Validate SQL using AST-based parsing.
-    
-    This is the first line of defense - validates at the SQL text level
-    before any execution attempt.
-    
+    Validate SQL using strict AST-based allowlist parsing.
+
+    Rules:
+      - Exactly one real statement (trailing comments/semicolons allowed)
+      - First keyword must be SELECT or WITH
+      - No dangerous DML/DDL keyword anywhere unless it is a function
+        call (e.g. REPLACE(...)) or a column alias (preceded by AS)
+
+    This eliminates false positives on REPLACE() while still catching
+    dangerous operations hidden inside CTEs/subqueries.
+
     Returns:
         (is_valid, error_message)
     """
     if not query or not query.strip():
         return False, "Empty query"
-    
+
     try:
-        # Parse the SQL into statements
-        statements = sqlparse.parse(query)
-        
-        if not statements:
+        # Keep only statements that contain real tokens — this lets
+        # trailing SQL comments after a single ';' pass validation.
+        statements = [
+            s for s in sqlparse.parse(query)
+            if _meaningful_tokens(s)
+        ]
+
+        if len(statements) == 0:
             return False, "Invalid SQL syntax"
-        
-        # Check each statement
-        for stmt in statements:
-            # Get the first non-comment, non-whitespace token (usually the statement type)
-            first_keyword = None
-            for token in stmt.flatten():
-                if not is_whitespace_token(token) and not is_comment_token(token):
-                    first_keyword = token.value.upper()
-                    break
-            
-            if first_keyword is None:
+        if len(statements) > 1:
+            return False, "Multiple statements not permitted"
+
+        tokens = _meaningful_tokens(statements[0])
+        if not tokens:
+            return False, "Empty query"
+
+        # Strict top-level allowlist: SELECT or WITH only
+        first_keyword = tokens[0].value.upper()
+        if first_keyword not in ALLOWED_FIRST_KEYWORDS:
+            return False, (
+                f"Operation not permitted: only SELECT/WITH queries allowed, "
+                f"got: {first_keyword}"
+            )
+
+        # Scan every keyword token for dangerous operations. A keyword is
+        # allowed when used as a function name (next token is '(') or as a
+        # column alias (previous token is AS).
+        for i, token in enumerate(tokens):
+            if token.ttype not in T.Keyword:
                 continue
-            
-            # Check if this is a dangerous statement type
-            if first_keyword in DANGEROUS_STATEMENT_TYPES:
-                return False, f"Dangerous operation not permitted: {first_keyword}"
-            
-            # Special handling for PRAGMA
-            if first_keyword == 'PRAGMA':
-                # Extract the pragma name
-                tokens = [t for t in stmt.flatten() if not is_whitespace_token(t) and not is_comment_token(t)]
-                if len(tokens) >= 2:
-                    pragma_name = tokens[1].value.lower().strip('\'"')
-                    if pragma_name in DANGEROUS_PRAGMA:
-                        return False, f"Dangerous PRAGMA operation not permitted: {pragma_name}"
-            
-            # Check for ATTACH DATABASE
-            if 'ATTACH' in first_keyword:
-                return False, "ATTACH DATABASE is not permitted"
-            
-            # Check for nested statements in subqueries that might hide dangerous ops
-            # We recursively check all tokens for dangerous keywords
-            for token in stmt.flatten():
-                if token.ttype in T.Keyword:
-                    token_upper = token.value.upper()
-                    if token_upper in DANGEROUS_STATEMENT_TYPES:
-                        return False, f"Dangerous operation detected in query: {token_upper}"
-        
+            word = token.value.upper()
+
+            if word == "PRAGMA":
+                return False, "PRAGMA operations are not permitted"
+
+            if word in DANGEROUS_STATEMENT_TYPES:
+                nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+                prv = tokens[i - 1] if i > 0 else None
+                if nxt is not None and nxt.value == "(":
+                    continue  # function call, e.g. REPLACE(a, b, c)
+                if prv is not None and prv.value.upper() == "AS":
+                    continue  # column alias, e.g. SELECT x AS delete
+                return False, f"Dangerous operation not permitted: {word}"
+
         return True, None
-        
+
     except Exception as e:
         return False, f"SQL parsing error: {str(e)}"
 
@@ -132,16 +141,22 @@ def create_sandbox_authorizer() -> callable:
         
         Returns SQLITE_DENY for unauthorized operations, SQLITE_OK otherwise.
         """
+        # Block memory-abuse / extension-loading functions by name.
+        # For SQLITE_FUNCTION the function name arrives in arg2 (arg1 is None).
+        if action == sqlite3.SQLITE_FUNCTION:
+            func_name = (arg2 or arg1 or "").lower()
+            if func_name in BLOCKED_SQLITE_FUNCTIONS:
+                return sqlite3.SQLITE_DENY
+
         # Define safe operations
         safe_actions = {
             sqlite3.SQLITE_SELECT,           # SELECT statements
             sqlite3.SQLITE_READ,             # Reading from tables/views
-            sqlite3.SQLITE_FUNCTION,         # SQL functions
-            sqlite3.SQLITE_TRANSACTION,      # Transaction control (read-only)
+            sqlite3.SQLITE_FUNCTION,         # SQL functions (filtered above)
             # Recursive CTEs require this
             getattr(sqlite3, "SQLITE_RECURSIVE", 33),
         }
-        
+
         # Allow these specific actions for CTEs and subqueries
         if action in safe_actions:
             return sqlite3.SQLITE_OK
@@ -180,11 +195,9 @@ def create_sandbox_authorizer() -> callable:
                 return sqlite3.SQLITE_OK
             return sqlite3.SQLITE_DENY
         
-        # Block transaction operations that could lead to writes
-        if action in (sqlite3.SQLITE_TRANSACTION,):
-            # Only allow BEGIN transactions (read-only)
-            if arg1 and arg1.upper() in ('BEGIN', 'DEFERRED', 'IMMEDIATE'):
-                return sqlite3.SQLITE_OK
+        # Block ALL transaction control — read-only SELECT queries never
+        # need BEGIN/COMMIT/ROLLBACK, and transactions are a write vector.
+        if action == sqlite3.SQLITE_TRANSACTION:
             return sqlite3.SQLITE_DENY
         
         # Default: deny unknown actions (fail-safe)
@@ -208,8 +221,12 @@ def is_query_safe(query: str) -> Tuple[bool, Optional[str]]:
     if not is_valid:
         return False, error
     
-    # Layer 2: Check for multiple statements (potential for injection)
-    statements = sqlparse.parse(query)
+    # Layer 2: Check for multiple statements (potential for injection).
+    # Comment-only "statements" (e.g. trailing SQL comments) don't count.
+    statements = [
+        s for s in sqlparse.parse(query)
+        if _meaningful_tokens(s)
+    ]
     if len(statements) > 1:
         return False, "Multiple statements not permitted"
 
