@@ -28,6 +28,9 @@ from dotenv import load_dotenv
 from benchmark.runner import BenchmarkRunner
 from benchmark.leaderboard import generate_leaderboard
 from benchmark.report import main as generate_report
+from benchmark.models import create_run_id
+from benchmark import persistence as bp
+from database import init_db
 
 # Enable UTF-8 output for Windows terminal (proper Unicode display)
 sys.stdout.reconfigure(encoding="utf-8")
@@ -55,9 +58,49 @@ def main():
         print("  python run_benchmark.py")
         sys.exit(1)
 
+    # Initialize DB tables (dev/local) and create initial running summary
+    init_db()
+    run_id = create_run_id()
+    bp.create_benchmark_run_record(
+        run_id=run_id,
+        model_configs=runner.config["models"],
+        task_configs=runner.benchmark_tasks,
+        settings=runner.config["settings"],
+        owner_user_id=None,  # CLI execution requires no dashboard auth
+    )
+
+    # Persist each TaskResult immediately via the shared persistence service
+    original_run_episode = runner._run_episode
+
+    def tracked_run_episode(client, model_cfg, task_id, difficulty):
+        task_result = original_run_episode(client, model_cfg, task_id, difficulty)
+        bp.save_task_result(
+            run_id=run_id,
+            model_cfg=model_cfg,
+            task_info={"id": task_id, "difficulty": difficulty},
+            task_result=task_result,
+        )
+        return task_result
+
+    runner._run_episode = tracked_run_episode
+
     # Run benchmark
-    print("\nRunning benchmark...\n")
-    results = runner.run()
+    print(f"\nRunning benchmark (run_id={run_id})...\n")
+    try:
+        results = runner.run()
+        bp.save_model_performances_for_run(
+            run_id=run_id,
+            total_tasks_per_model=len(runner.benchmark_tasks),
+        )
+        bp.finalize_benchmark_summary(run_id=run_id, status="completed")
+    except Exception as exc:
+        bp.save_model_performances_for_run(run_id=run_id)
+        bp.finalize_benchmark_summary(
+            run_id=run_id,
+            status="failed",
+            error_summary={"error": str(exc)},
+        )
+        raise
 
     # Ensure output directory exists
     Path(OUTPUT_DIR).mkdir(exist_ok=True)

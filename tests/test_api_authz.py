@@ -88,6 +88,25 @@ def test_delete_job_requires_admin_auth(client):
     assert client.delete("/jobs/fake-id").status_code == 401
 
 
+def test_job_read_routes_require_auth(client):
+    assert client.get("/jobs").status_code == 401
+    assert client.get("/status/fake-id").status_code == 401
+    assert client.get("/results/fake-id").status_code == 401
+
+
+def test_api_500_responses_are_sanitized(client, monkeypatch):
+    from analytics import analytics_engine
+
+    def _boom():
+        raise RuntimeError("secret-db-password-leak-xyz")
+
+    monkeypatch.setattr(analytics_engine, "get_model_comparison_data", _boom)
+    r = client.get("/api/analytics/model-comparison")
+    assert r.status_code == 500
+    assert r.json() == {"detail": "Internal server error"}
+    assert "secret-db-password-leak-xyz" not in r.text
+
+
 # ── Ownership / IDOR → 403 ────────────────────────────────────────────────────
 
 def test_cross_user_session_access_forbidden(client):
@@ -98,11 +117,11 @@ def test_cross_user_session_access_forbidden(client):
     assert r.status_code == 200
     sid = r.json()["session_id"]
 
-    # Bob cannot read, step, reset, or delete Alice's session
-    assert client.get(f"/session/{sid}/state", headers=bob).status_code == 403
-    assert client.post(f"/session/{sid}/step", json={"query": "SELECT 1"}, headers=bob).status_code == 403
-    assert client.post(f"/session/{sid}/reset", json={}, headers=bob).status_code == 403
-    assert client.delete(f"/session/{sid}", headers=bob).status_code == 403
+    # Bob cannot read, step, reset, or delete Alice's session (404 prevents existence leak)
+    assert client.get(f"/session/{sid}/state", headers=bob).status_code == 404
+    assert client.post(f"/session/{sid}/step", json={"query": "SELECT 1"}, headers=bob).status_code == 404
+    assert client.post(f"/session/{sid}/reset", json={}, headers=bob).status_code == 404
+    assert client.delete(f"/session/{sid}", headers=bob).status_code == 404
 
     # Alice can use her own session
     r = client.post(f"/session/{sid}/reset", json={"task_id": "fix_syntax_simple"}, headers=alice)
@@ -137,12 +156,11 @@ def test_sessions_list_scoped_to_owner(client):
     client.delete(f"/session/{r2}", headers=bob)
 
 
-def test_delete_job_admin_only(client):
+def test_delete_job_owner_or_admin_only(client):
     alice = _token(client, "alice")
     admin = _token(client, "admin1")
-    # Non-admin authenticated user is forbidden (403), not merely unauthenticated
-    assert client.delete("/jobs/fake-id", headers=alice).status_code == 403
-    # Admin reaches the handler (404 for unknown job, not 401/403)
+    # Inaccessible/unknown job returns 404 to avoid leaking job existence
+    assert client.delete("/jobs/fake-id", headers=alice).status_code == 404
     assert client.delete("/jobs/fake-id", headers=admin).status_code == 404
 
 

@@ -29,9 +29,10 @@ COPY --chown=appuser:appuser pyproject.toml requirements.txt uv.lock ./
 COPY --chown=appuser:appuser sql_query_env ./sql_query_env
 COPY --chown=appuser:appuser server ./server
 COPY --chown=appuser:appuser benchmark ./benchmark
-COPY --chown=appuser:appuser auth.py database.py analytics.py \
+COPY --chown=appuser:appuser auth.py bootstrap_admin.py database.py analytics.py \
     logging_config.py performance_monitor.py run_benchmark.py \
-    generate_seed_data.py inference.py ./
+    generate_seed_data.py inference.py alembic.ini ./
+COPY --chown=appuser:appuser alembic ./alembic
 
 # Install dependencies and the package itself.
 # --no-build-isolation: requirements.txt already provides setuptools>=69,

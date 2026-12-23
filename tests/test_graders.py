@@ -348,6 +348,68 @@ class TestDatabaseManager:
         assert err2 is not None
 
 
+class TestEmptyResultColumnSchemas:
+    """Ensure 0-row results preserve explicit column names during grading."""
+
+    def test_empty_results_identical_schema_scores_one(self):
+        from sql_query_env.graders import compute_task_score_dicts
+
+        grade = compute_task_score_dicts(
+            agent_result=[],
+            expected_result=[],
+            error_message="",
+            query="SELECT id, name FROM users WHERE 1=0",
+            ground_truth_query="SELECT id, name FROM users WHERE 1=0",
+            pred_cols=["id", "name"],
+            gt_cols=["id", "name"],
+        )
+        assert grade["result_score"] == 1.0
+        assert grade["is_solved"] is True
+
+    def test_empty_results_mismatched_schema_scores_below_one(self):
+        from sql_query_env.graders import compute_task_score_dicts
+
+        grade_diff_name = compute_task_score_dicts(
+            agent_result=[],
+            expected_result=[],
+            error_message="",
+            query="SELECT id, salary FROM users WHERE 1=0",
+            ground_truth_query="SELECT id, name FROM users WHERE 1=0",
+            pred_cols=["id", "salary"],
+            gt_cols=["id", "name"],
+        )
+        assert grade_diff_name["result_score"] < 1.0
+        assert grade_diff_name["is_solved"] is False
+
+        grade_diff_count = compute_task_score_dicts(
+            agent_result=[],
+            expected_result=[],
+            error_message="",
+            query="SELECT id FROM users WHERE 1=0",
+            ground_truth_query="SELECT id, name FROM users WHERE 1=0",
+            pred_cols=["id"],
+            gt_cols=["id", "name"],
+        )
+        assert grade_diff_count["result_score"] < 1.0
+        assert grade_diff_count["is_solved"] is False
+
+    def test_database_manager_preserves_columns_on_empty_result(self):
+        db = DatabaseManager()
+        db.setup(
+            schema_ddl="CREATE TABLE users (id INTEGER, name TEXT, salary INTEGER)",
+            seed_data_sql="",
+        )
+        try:
+            rows, cols, err = db.execute_query_with_columns(
+                "SELECT id, salary FROM users WHERE id = -1"
+            )
+            assert err is None
+            assert rows == []
+            assert cols == ["id", "salary"]
+        finally:
+            db.teardown()
+
+
 # ── Security Tests (AST-based validation) ─────────────────────────────────────
 
 class TestSecurityValidation:

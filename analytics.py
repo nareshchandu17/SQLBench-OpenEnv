@@ -30,35 +30,64 @@ class AnalyticsEngine:
             "outlier": "🔍 {model} has outlier performance in run {run_id} (score: {score:.3f})"
         }
     
-    def get_model_comparison_data(self) -> Dict[str, List[Dict]]:
+    def get_model_comparison_data(
+        self,
+        completed_only: bool = True,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> Dict[str, List[Dict]]:
         """
-        Get time-series data for model comparison across runs.
-        
-        Returns:
-            Dict mapping model names to list of performance data points
+        Get time-series data for model comparison across persisted runs.
+        Filters to completed BenchmarkSummary runs by default so incomplete
+        or failed runs do not skew historical analytics.
         """
-        db = SessionLocal()
+        import database
+        from benchmark.models import deserialize_extra_data
+
+        bounded_limit = max(1, min(limit, 5000))
+        bounded_offset = max(0, offset)
+
+        db = database.SessionLocal()
         try:
-            # Query all model performance data ordered by timestamp
-            data = db.query(ModelPerformance)\
-                   .order_by(ModelPerformance.created_at)\
-                   .all()
-            
-            # Group by model name
+            query = db.query(ModelPerformance).join(
+                BenchmarkSummary,
+                ModelPerformance.run_id == BenchmarkSummary.run_id,
+            )
+            if completed_only:
+                query = query.filter(BenchmarkSummary.status == "completed")
+
+            data = (
+                query.order_by(ModelPerformance.created_at)
+                .offset(bounded_offset)
+                .limit(bounded_limit)
+                .all()
+            )
+
             result = defaultdict(list)
-            
             for row in data:
                 result[row.model_name].append({
                     "run_id": row.run_id,
+                    "model_id": row.model_id,
                     "score": row.average_score,
                     "timestamp": row.created_at.isoformat() if row.created_at else None,
                     "solve_rate": row.solve_rate,
                     "tasks_solved": row.tasks_solved,
-                    "total_tasks": row.total_tasks
+                    "total_tasks": row.total_tasks,
+                    "completed_tasks": row.completed_tasks,
+                    "avg_duration": row.avg_duration,
+                    "total_duration": row.total_duration,
+                    "easy_avg": row.easy_avg,
+                    "medium_avg": row.medium_avg,
+                    "hard_avg": row.hard_avg,
+                    "input_tokens": row.input_tokens,
+                    "output_tokens": row.output_tokens,
+                    "total_tokens": row.total_tokens,
+                    "estimated_cost_usd": row.estimated_cost_usd,
+                    "error_categories": deserialize_extra_data(row.error_categories) or {},
                 })
-            
+
             return dict(result)
-            
+
         except Exception as e:
             print(f"Error fetching model comparison data: {e}")
             return {}

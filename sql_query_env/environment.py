@@ -34,6 +34,7 @@ class SQLQueryEnv:
         self._db = DatabaseManager()
         self._rng = random.Random(seed)
         self._state: Optional[TaskState] = None
+        self._expected_columns: List[str] = []
         self._high_water_mark: float = 0.0
     
     # ── Public API (OpenEnv spec) ─────────────────────────────────────────────
@@ -78,8 +79,11 @@ class SQLQueryEnv:
             seed_data_sql=seed_data_sql,
         )
         
-        # Pre-compute ground truth result (hidden from agent)
-        expected_result = self._db.get_reference_result(task["ground_truth_query"])
+        # Pre-compute ground truth result and column schema (hidden from agent)
+        expected_result, expected_columns = self._db.get_reference_result_with_columns(
+            task["ground_truth_query"]
+        )
+        self._expected_columns = expected_columns
         
         # Initialize episode state
         self._state = TaskState(
@@ -121,8 +125,8 @@ class SQLQueryEnv:
         
         is_final = s.step_count >= s.max_steps
         
-        # Execute agent's query
-        agent_result, error_message = self._db.execute_query(action.query)
+        # Execute agent's query (preserving column names on 0-row results)
+        agent_result, agent_columns, error_message = self._db.execute_query_with_columns(action.query)
         if agent_result is None:
             agent_result = []
 
@@ -133,6 +137,8 @@ class SQLQueryEnv:
             error_message=error_message or "",
             query=action.query,
             ground_truth_query=s.ground_truth_query,
+            pred_cols=agent_columns,
+            gt_cols=self._expected_columns,
         )
 
         # Step reward: only net new progress past the high-water mark pays out

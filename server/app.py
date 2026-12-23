@@ -17,12 +17,13 @@ import os
 import json
 import uuid
 import asyncio
+import logging
 import threading
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 
-from fastapi import FastAPI, Body, BackgroundTasks, Depends, HTTPException, status
+from fastapi import FastAPI, Body, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from dataclasses import asdict
@@ -30,18 +31,45 @@ from dataclasses import asdict
 from sql_query_env.environment import SQLQueryEnv
 from sql_query_env.models import SQLAction
 from sql_query_env.tasks import TASKS, TASK_INDEX
-from server.session_manager import session_manager, SessionLimitExceeded
+from server.session_manager import (
+    session_manager,
+    SessionAccessDeniedError,
+    SessionCleanupError,
+    SessionLimitExceeded,
+    SessionNotFoundError,
+)
 
 # Database imports
-from database import init_db, get_db
-from benchmark.models import BenchmarkRun, BenchmarkSummary, LeaderboardView, ModelPerformance, User
+from database import init_db, get_db, dispose_engine, check_db_health, verify_schema_revision
+from benchmark.models import BenchmarkJob, BenchmarkRun, BenchmarkSummary, LeaderboardView, ModelPerformance, User
+from benchmark import persistence as bp
 
 # Authentication imports
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from auth import (
-    authenticate_user, create_access_token, get_current_active_user,
-    get_current_admin_user, get_password_hash, create_default_admin,
-    ACCESS_TOKEN_EXPIRE_MINUTES
+    AUTH_COOKIE_NAME,
+    CSRF_COOKIE_NAME,
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    authenticate_user,
+    clear_auth_cookies,
+    create_access_token,
+    create_default_admin,
+    extract_token_from_request,
+    generate_csrf_token,
+    get_allowed_origins,
+    get_current_active_user,
+    get_current_admin_user,
+    get_password_hash,
+    is_production,
+    login_rate_limiter,
+    revoke_token,
+    sanitize_error_message,
+    serialize_user,
+    set_auth_cookies,
+    validate_email,
+    validate_origin_and_csrf,
+    validate_password_strength,
+    validate_username,
 )
 from sqlalchemy.orm import Session
 
@@ -50,6 +78,7 @@ from sqlalchemy.orm import Session
 APP_TITLE = "SQLBench-OpenEnv"
 PORT = 7860
 OUTPUT_DIR = Path("benchmark_output")
+logger = logging.getLogger(__name__)
 
 # ── FastAPI Setup ──────────────────────────────────────────────────────────
 
@@ -62,42 +91,66 @@ app = FastAPI(
 # ── CORS ────────────────────────────────────────────────────────────────────
 # Explicit allowlist from ALLOWED_ORIGINS (comma-separated). In dev, defaults
 # to localhost origins; in production an unset allowlist fails closed.
-_ENV_NAME = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").lower()
-_allowed = os.getenv("ALLOWED_ORIGINS", "")
-if _allowed:
-    ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()]
-elif _ENV_NAME == "production":
-    ALLOWED_ORIGINS = []
-else:
-    ALLOWED_ORIGINS = ["http://localhost:3000", "http://localhost:7860"]
+ALLOWED_ORIGINS = get_allowed_origins()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
 )
 
 # ── Global Environment Instance (DEPRECATED - Use Session Manager) ─────────
-# NOTE: The global env is kept for backward compatibility but should not be used.
-# New code should use session_manager for session-based isolation.
-env = SQLQueryEnv(seed=42)
+# Disabled by default in production to prevent cross-user interference.
+# Enable explicitly only for local development via ENABLE_LEGACY_GLOBAL_ENDPOINTS=true.
+def _legacy_global_endpoints_enabled() -> bool:
+    explicit = os.getenv("ENABLE_LEGACY_GLOBAL_ENDPOINTS")
+    if explicit is not None and explicit.strip() != "":
+        return explicit.strip().lower() in {"1", "true", "yes", "on"}
+    return not is_production()
+
+
+_legacy_env: Optional[SQLQueryEnv] = None
 
 # Serializes access to the legacy global env across concurrent requests
 _legacy_env_lock = threading.Lock()
 
-# ── Job Store for Background Benchmark Execution ───────────────────────
 
-jobs: Dict[str, Dict[str, Any]] = {}  # In-memory job store
+def _get_legacy_env() -> SQLQueryEnv:
+    """Lazily initialize the legacy global environment (dev only)."""
+    global _legacy_env
+    if _legacy_env is None:
+        _legacy_env = SQLQueryEnv(seed=42)
+    return _legacy_env
+
+# ── Legacy Job Store Compatibility Shim ─────────────────────────────────
+# Authoritative job storage lives in the `benchmark_jobs` database table via
+# `benchmark.persistence`. This empty dict is retained only for test fixtures
+# that call `jobs.clear()`; endpoints read/write exclusively through the DB.
+jobs: Dict[str, Dict[str, Any]] = {}
+_jobs_lock = threading.Lock()
 
 # ── Database Initialization ───────────────────────────────────────────────
 
 @app.on_event("startup")
 async def startup_event():
-    """Initialize database tables on startup."""
-    init_db()
-    print("✅ Database initialized")
+    """Verify DB connectivity/migrations in production (or init_db in dev/test) and recover state."""
+    if is_production():
+        if not check_db_health():
+            raise RuntimeError("Production database is unreachable at startup.")
+        verify_schema_revision()
+        print("✅ Production database health & schema revision verified")
+    else:
+        init_db()
+        print("✅ Database initialized")
+
+    interrupted_jobs = bp.recover_interrupted_jobs()
+    interrupted_sessions = bp.recover_interrupted_sessions()
+    if interrupted_jobs:
+        print(f"Marked {interrupted_jobs} interrupted benchmark job(s) after restart")
+    if interrupted_sessions:
+        print(f"Marked {interrupted_sessions} stale session record(s) expired after restart")
     
     # Create default admin user only when explicitly enabled.
     # Credentials are never printed to stdout.
@@ -112,6 +165,12 @@ async def startup_event():
     # Start background task for session cleanup
     asyncio.create_task(session_cleanup_task())
     print("✅ Session cleanup task started")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Dispose database connection pool gracefully on shutdown."""
+    dispose_engine()
 
 
 async def session_cleanup_task():
@@ -172,293 +231,124 @@ def escape_html(text: str) -> str:
 
 
 def save_benchmark_result(run_id: str, model_cfg: Dict, task_info: Dict, result: Any):
-    """Save benchmark result to database."""
-    from database import SessionLocal
-    from benchmark.models import BenchmarkRun, serialize_errors, serialize_extra_data, create_run_id
-    
-    db = SessionLocal()
-    try:
-        # Extract result data
-        if hasattr(result, 'model_dump'):
-            result_data = result.model_dump()
-        else:
-            result_data = asdict(result)
-        
-        # Create benchmark run entry
-        db_entry = BenchmarkRun(
+    """Persist an individual TaskResult using the shared persistence service."""
+    return bp.save_task_result(
+        run_id=run_id,
+        model_cfg=model_cfg,
+        task_info=task_info,
+        task_result=result,
+    )
+
+
+def save_model_performance(run_id: str, results: List[Any] = None, total_tasks_per_model: Optional[int] = None):
+    """Compute and upsert ModelPerformance rows from persisted BenchmarkRun rows."""
+    return bp.save_model_performances_for_run(
+        run_id=run_id,
+        total_tasks_per_model=total_tasks_per_model,
+    )
+
+
+def save_benchmark_summary(run_id: str, model_configs: List[Dict], task_configs: List[Dict],
+                         settings: Dict, results: List[Any], status: str = "completed",
+                         owner_user_id: Optional[int] = None):
+    """Create (if running) or finalize the existing BenchmarkSummary row."""
+    if status == "running":
+        return bp.create_benchmark_run_record(
             run_id=run_id,
-            model_name=model_cfg.get("name", "Unknown"),
-            model_id=model_cfg.get("id", "unknown"),
-            task_id=task_info.get("id", "unknown"),
-            task_difficulty=task_info.get("difficulty", "unknown"),
-            episode_score=result_data.get("episode_score", 0.0),
-            total_reward=result_data.get("total_reward", 0.0),
-            steps_taken=result_data.get("steps_taken", 0),
-            solved=result_data.get("solved", False),
-            duration_seconds=result_data.get("duration_seconds", 0.0),
-            error_category=result_data.get("error_category", ""),
-            api_errors=serialize_errors(result_data.get("api_errors", [])),
-            status="completed"
+            model_configs=model_configs,
+            task_configs=task_configs,
+            settings=settings,
+            owner_user_id=owner_user_id,
         )
-        
-        db.add(db_entry)
-        db.commit()
-        
-    except Exception as e:
-        print(f"Failed to save benchmark result: {e}")
-        db.rollback()
-    finally:
-        db.close()
+    return bp.finalize_benchmark_summary(run_id=run_id, status=status)
 
 
-def save_model_performance(run_id: str, results: List[Any]):
-    """Save individual model performance data for analytics."""
-    from database import SessionLocal
-    from benchmark.models import ModelPerformance, serialize_errors
-    from collections import defaultdict
-    
-    db = SessionLocal()
+def run_benchmark_background(job_id: str, owner_user_id: Optional[int] = None):
+    """
+    Background task to run the full benchmark pipeline with database persistence.
+    Uses the same `benchmark.persistence` service as the CLI runner.
+    """
+    run_id: Optional[str] = None
+    completed_count = 0
     try:
-        # Group results by model
-        model_results = defaultdict(list)
-        
-        for result in results:
-            if hasattr(result, 'model_name'):
-                model_name = result.model_name
-            elif hasattr(result, 'model_id'):
-                # Look up model name from config if needed
-                model_name = result.model_id
-            else:
-                continue
-                
-            model_results[model_name].append(result)
-        
-        # Calculate and save performance metrics for each model
-        for model_name, model_task_results in model_results.items():
-            if not model_task_results:
-                continue
-            
-            # Calculate metrics
-            scores = []
-            solve_rates = []
-            durations = []
-            easy_scores = []
-            medium_scores = []
-            hard_scores = []
-            
-            error_categories = defaultdict(int)
-            
-            for task_result in model_task_results:
-                if hasattr(task_result, 'episode_score'):
-                    scores.append(task_result.episode_score)
-                elif hasattr(task_result, 'model_dump'):
-                    data = task_result.model_dump()
-                    scores.append(data.get('episode_score', 0.0))
-                else:
-                    scores.append(0.0)
-                
-                # Solve rate
-                solved = hasattr(task_result, 'solved') and task_result.solved
-                solve_rates.append(1.0 if solved else 0.0)
-                
-                # Duration
-                if hasattr(task_result, 'duration_seconds'):
-                    durations.append(task_result.duration_seconds)
-                else:
-                    durations.append(0.0)
-                
-                # Error categories
-                if hasattr(task_result, 'error_category'):
-                    error_categories[task_result.error_category] += 1
-            
-            # Calculate averages
-            avg_score = sum(scores) / len(scores) if scores else 0.0
-            avg_solve_rate = sum(solve_rates) / len(solve_rates) if solve_rates else 0.0
-            avg_duration = sum(durations) / len(durations) if durations else 0.0
-            
-            # Create model performance entry
-            performance_entry = ModelPerformance(
-                run_id=run_id,
-                model_name=model_name,
-                model_id=model_name.lower().replace(' ', '-'),
-                average_score=avg_score,
-                tasks_solved=int(sum(solve_rates)),
-                total_tasks=len(model_task_results),
-                solve_rate=avg_solve_rate,
-                avg_duration=avg_duration,
-                total_duration=sum(durations),
-                error_categories=serialize_extra_data(dict(error_categories))
-            )
-            
-            db.add(performance_entry)
-        
-        db.commit()
-        
-    except Exception as e:
-        print(f"Failed to save model performance: {e}")
-        db.rollback()
-    finally:
-        db.close()
+        bp.update_job_progress(job_id, status="running")
 
-
-def save_benchmark_summary(run_id: str, model_configs: List[Dict], task_configs: List[Dict], 
-                         settings: Dict, results: List[Any], status: str = "completed"):
-    """Save benchmark summary to database."""
-    from database import SessionLocal
-    from benchmark.models import BenchmarkSummary, serialize_extra_data
-    from datetime import datetime
-    
-    db = SessionLocal()
-    try:
-        # Calculate summary metrics
-        total_tasks = len(task_configs) * len(model_configs)
-        completed_tasks = len(results)
-        
-        # Calculate average score
-        if results:
-            if hasattr(results[0], 'episode_score'):
-                scores = [r.episode_score for r in results]
-            else:
-                scores = [r.get('episode_score', 0) for r in results]
-            average_score = sum(scores) / len(scores)
-            total_duration = sum(r.get('duration_seconds', 0) for r in results)
-        else:
-            average_score = 0.0
-            total_duration = 0.0
-        
-        # Create summary entry
-        summary = BenchmarkSummary(
-            run_id=run_id,
-            started_at=datetime.now(),
-            completed_at=datetime.now() if status == "completed" else None,
-            status=status,
-            models_config=serialize_extra_data(model_configs),
-            tasks_config=serialize_extra_data(task_configs),
-            settings=serialize_extra_data(settings),
-            total_tasks=total_tasks,
-            completed_tasks=completed_tasks,
-            average_score=average_score,
-            total_duration=total_duration
-        )
-        
-        db.add(summary)
-        db.commit()
-        
-    except Exception as e:
-        print(f"Failed to save benchmark summary: {e}")
-        db.rollback()
-    finally:
-        db.close()
-
-
-def run_benchmark_background(job_id: str):
-    """Background task to run the full benchmark pipeline with database persistence."""
-    try:
-        # Update job status
-        jobs[job_id]["status"] = "running"
-        jobs[job_id]["started_at"] = datetime.now().isoformat()
-        
-        # Import and run benchmark
         import sys
         from pathlib import Path as PathLib
         sys.path.insert(0, str(PathLib(__file__).parent.parent))
         from benchmark.runner import BenchmarkRunner
         from benchmark.models import create_run_id
-        
-        # Initialize runner and create run ID
+
         runner = BenchmarkRunner()
         run_id = create_run_id()
-        jobs[job_id]["run_id"] = run_id
-        
         total_tasks = len(runner.config["models"]) * len(runner.benchmark_tasks)
-        
-        # Update total tasks count
-        jobs[job_id]["total_tasks"] = total_tasks
-        jobs[job_id]["completed_tasks"] = 0
-        jobs[job_id]["current_model"] = ""
-        jobs[job_id]["current_task"] = ""
-        
-        # Save initial summary
-        save_benchmark_summary(
+
+        bp.create_benchmark_run_record(
             run_id=run_id,
             model_configs=runner.config["models"],
             task_configs=runner.benchmark_tasks,
             settings=runner.config["settings"],
-            results=[],
-            status="running"
+            owner_user_id=owner_user_id,
         )
-        
-        # Custom progress tracking with database persistence
+        bp.update_job_progress(
+            job_id,
+            run_id=run_id,
+            total_tasks=total_tasks,
+            completed_tasks=0,
+            current_model="",
+            current_task="",
+        )
+
         original_run_episode = runner._run_episode
-        all_results = []
-        
+
         def tracked_run_episode(client, model_cfg, task_id, difficulty):
-            # Update progress
-            jobs[job_id]["completed_tasks"] += 1
-            jobs[job_id]["current_model"] = model_cfg["name"]
-            jobs[job_id]["current_task"] = f"{task_id} [{difficulty}]"
-            
-            # Run original episode
-            result = original_run_episode(client, model_cfg, task_id, difficulty)
-            
-            # Save to database
+            nonlocal completed_count
+            bp.update_job_progress(
+                job_id,
+                current_model=model_cfg.get("name", ""),
+                current_task=f"{task_id} [{difficulty}]",
+            )
+            task_result = original_run_episode(client, model_cfg, task_id, difficulty)
             task_info = {"id": task_id, "difficulty": difficulty}
-            save_benchmark_result(run_id, model_cfg, task_info, result)
-            all_results.append(result)
-            
-            return result
-        
-        # Monkey patch for progress tracking
+            bp.save_task_result(run_id, model_cfg, task_info, task_result)
+            completed_count += 1
+            bp.update_job_progress(job_id, completed_tasks=completed_count)
+            return task_result
+
         runner._run_episode = tracked_run_episode
-        
-        # Run benchmark
         results = runner.run()
-        
-        # Store results in job
-        jobs[job_id]["status"] = "completed"
-        jobs[job_id]["completed_at"] = datetime.now().isoformat()
-        jobs[job_id]["results"] = [asdict(result) for result in results]
-        
-        # Save model performance data for analytics
-        save_model_performance(run_id, results)
-        
-        # Save final summary to database
-        save_benchmark_summary(
+
+        # Persist model performance aggregates and finalize the existing summary
+        bp.save_model_performances_for_run(
             run_id=run_id,
-            model_configs=runner.config["models"],
-            task_configs=runner.benchmark_tasks,
-            settings=runner.config["settings"],
-            results=results,
-            status="completed"
+            total_tasks_per_model=len(runner.benchmark_tasks),
         )
-        
-        # Generate output files (same as CLI)
+        bp.finalize_benchmark_summary(run_id=run_id, status="completed")
+        bp.update_job_progress(job_id, status="completed", completed_tasks=completed_count)
+
+        # Export JSON reports (secondary export; DB is source of truth)
         from benchmark.report import generate_reports
         generate_reports(results, OUTPUT_DIR)
-        
+
     except Exception as e:
-        # Mark as failed
-        jobs[job_id]["status"] = "failed"
-        jobs[job_id]["error"] = str(e)
-        jobs[job_id]["failed_at"] = datetime.now().isoformat()
-        
-        # Save failed summary if we have a run_id
-        if "run_id" in jobs[job_id]:
+        sanitized_error = sanitize_error_message(str(e))
+        bp.update_job_progress(
+            job_id,
+            status="failed",
+            completed_tasks=completed_count,
+            error_message=sanitized_error,
+        )
+        if run_id is not None:
             try:
-                save_benchmark_summary(
-                    run_id=jobs[job_id]["run_id"],
-                    model_configs=runner.config["models"] if 'runner' in locals() else [],
-                    task_configs=runner.benchmark_tasks if 'runner' in locals() else [],
-                    settings=runner.config["settings"] if 'runner' in locals() else {},
-                    results=all_results if 'all_results' in locals() else [],
-                    status="failed"
+                bp.save_model_performances_for_run(run_id=run_id)
+                bp.finalize_benchmark_summary(
+                    run_id=run_id,
+                    status="failed",
+                    error_summary={"error": sanitized_error},
                 )
-            except:
-                pass  # Don't let summary saving fail the error reporting
-        
-        import traceback
-        print(f"Benchmark job {job_id} failed: {e}")
-        traceback.print_exc()
+            except Exception:
+                pass
+        print(f"Benchmark job {job_id} failed: {sanitized_error}")
 
 
 # ── Intelligent Visualization Helpers ───────────────────────────────────────
@@ -1922,20 +1812,84 @@ def generate_dashboard_html(
         }}
 
         .login-box {{
-            background: var(--card-bg);
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-lg);
+            background: rgba(18, 18, 26, 0.96);
+            border: 1px solid rgba(139, 92, 246, 0.25);
+            border-radius: var(--radius-lg, 16px);
             padding: 40px;
             width: 100%;
-            max-width: 400px;
-            box-shadow: 0 20px 40px rgba(0,0,0,0.4);
+            max-width: 420px;
+            box-shadow: 0 24px 60px rgba(0,0,0,0.55);
         }}
 
         .login-box h2 {{
             color: var(--text-primary);
-            margin: 0 0 24px 0;
+            margin: 0 0 8px 0;
             font-size: 24px;
             text-align: center;
+        }}
+
+        .login-subtitle {{
+            color: var(--text-secondary);
+            font-size: 13px;
+            text-align: center;
+            margin: 0 0 24px 0;
+        }}
+
+        .login-label {{
+            display: block;
+            color: var(--text-secondary);
+            font-size: 12px;
+            font-weight: 500;
+            margin-bottom: 6px;
+        }}
+
+        .login-btn:disabled {{
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none;
+            box-shadow: none;
+        }}
+
+        .role-badge {{
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            margin-left: 6px;
+        }}
+
+        .role-badge.admin {{
+            background: rgba(139, 92, 246, 0.2);
+            color: #c4b5fd;
+            border: 1px solid rgba(139, 92, 246, 0.4);
+        }}
+
+        .role-badge.user {{
+            background: rgba(6, 182, 212, 0.15);
+            color: #67e8f9;
+            border: 1px solid rgba(6, 182, 212, 0.35);
+        }}
+
+        .user-menu {{
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            z-index: 1000;
+            display: none;
+            align-items: center;
+            gap: 12px;
+            padding: 6px 12px;
+            background: rgba(18, 18, 26, 0.85);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: var(--radius-sm, 8px);
+            backdrop-filter: blur(8px);
+        }}
+
+        #dashboardContainer {{
+            display: none;
         }}
 
         .login-input {{
@@ -2031,21 +1985,23 @@ def generate_dashboard_html(
     <!-- User Menu -->
     <div class="user-menu" id="userMenu">
         <span class="user-info" id="userInfo"></span>
-        <!-- Login button removed -->
-        <button class="logout-btn" id="logoutBtn" onclick="logout()" style="display: none;">Logout</button>
+        <span class="role-badge" id="userRoleBadge"></span>
+        <button class="logout-btn" id="logoutBtn" onclick="logout()">Logout</button>
     </div>
 
-    <!-- Login Modal -->
-    <div class="login-modal" id="loginModal">
+    <!-- Login Screen -->
+    <div class="login-modal active" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
         <div class="login-box">
-            <h2>🔐 Admin Login</h2>
-            <div class="login-error" id="loginError">Invalid credentials</div>
-            <input type="text" class="login-input" id="username" placeholder="Username" value="admin">
-            <input type="password" class="login-input" id="password" placeholder="Password">
-            <button class="login-btn" onclick="login()">Sign In</button>
-            <p style="text-align: center; color: var(--text-secondary); font-size: 13px; margin-top: 16px;">
-                Default: admin / admin
-            </p>
+            <h2 id="loginTitle">SQLBench-OpenEnv</h2>
+            <p class="login-subtitle">Sign in to access the benchmark dashboard</p>
+            <div class="login-error" id="loginError" role="alert"></div>
+            <form id="loginForm" onsubmit="handleLoginSubmit(event)" novalidate>
+                <label class="login-label" for="username">Username</label>
+                <input type="text" class="login-input" id="username" name="username" placeholder="Enter your username" autocomplete="username" required>
+                <label class="login-label" for="password">Password</label>
+                <input type="password" class="login-input" id="password" name="password" placeholder="Enter your password" autocomplete="current-password" required>
+                <button type="submit" class="login-btn" id="loginSubmitBtn">Sign In</button>
+            </form>
         </div>
     </div>
 
@@ -2053,7 +2009,7 @@ def generate_dashboard_html(
     <div class="bg-mesh"></div>
     <div class="particles" id="particles"></div>
 
-    <div class="container">
+    <div class="container" id="dashboardContainer">
         <!-- Premium Hero Section -->
         <div class="hero">
             <div class="hero-badge">
@@ -2071,7 +2027,7 @@ def generate_dashboard_html(
 
             <!-- Premium CTA -->
             <div class="cta-container">
-                <button id="runBenchmarkBtn" class="btn-premium" onclick="runBenchmark()">
+                <button id="runBenchmarkBtn" class="btn-premium" onclick="runBenchmark()" style="display: none;">
                     <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                         <polygon points="5 3 19 12 5 21 5 3"/>
                     </svg>
@@ -2320,11 +2276,207 @@ def generate_dashboard_html(
         // Initialize particles on load
         initParticles();
         
+        // ── Authentication State & Helpers (HttpOnly Cookie + CSRF) ──
+        let currentUser = null;
+        let isLoggingIn = false;
+
+        function getCookie(name) {{
+            const prefix = name + '=';
+            const cookies = document.cookie ? document.cookie.split(';') : [];
+            for (const c of cookies) {{
+                const trimmed = c.trim();
+                if (trimmed.startsWith(prefix)) {{
+                    return decodeURIComponent(trimmed.substring(prefix.length));
+                }}
+            }}
+            return '';
+        }}
+
+        function showLoginScreen(errorMessage = '') {{
+            currentUser = null;
+            if (pollingInterval) {{
+                clearInterval(pollingInterval);
+                pollingInterval = null;
+            }}
+            currentJobId = null;
+
+            const dashboard = document.getElementById('dashboardContainer');
+            const userMenu = document.getElementById('userMenu');
+            const loginModal = document.getElementById('loginModal');
+            const loginError = document.getElementById('loginError');
+            const runBtn = document.getElementById('runBenchmarkBtn');
+            const progressContainer = document.getElementById('progressContainer');
+            const progressFill = document.getElementById('progressFill');
+            const progressText = document.getElementById('progressText');
+
+            if (dashboard) dashboard.style.display = 'none';
+            if (userMenu) userMenu.style.display = 'none';
+            if (runBtn) runBtn.style.display = 'none';
+            if (progressContainer) progressContainer.style.display = 'none';
+            if (progressFill) progressFill.style.width = '0%';
+            if (progressText) progressText.textContent = '';
+            if (loginModal) loginModal.classList.add('active');
+
+            if (loginError) {{
+                if (errorMessage) {{
+                    loginError.textContent = errorMessage;
+                    loginError.style.display = 'block';
+                }} else {{
+                    loginError.textContent = '';
+                    loginError.style.display = 'none';
+                }}
+            }}
+        }}
+
+        function showDashboard(user) {{
+            currentUser = user;
+            const dashboard = document.getElementById('dashboardContainer');
+            const userMenu = document.getElementById('userMenu');
+            const loginModal = document.getElementById('loginModal');
+            const userInfo = document.getElementById('userInfo');
+            const roleBadge = document.getElementById('userRoleBadge');
+            const runBtn = document.getElementById('runBenchmarkBtn');
+
+            if (loginModal) loginModal.classList.remove('active');
+            if (dashboard) dashboard.style.display = 'block';
+            if (userMenu) userMenu.style.display = 'flex';
+            if (userInfo) userInfo.textContent = user.username || '';
+
+            const role = user.role || (user.is_admin ? 'admin' : 'user');
+            if (roleBadge) {{
+                roleBadge.textContent = role;
+                roleBadge.className = 'role-badge ' + (role === 'admin' ? 'admin' : 'user');
+            }}
+            if (runBtn) {{
+                runBtn.style.display = (role === 'admin') ? 'inline-flex' : 'none';
+            }}
+        }}
+
+        async function apiFetch(url, options = {{}}) {{
+            const method = (options.method || 'GET').toUpperCase();
+            const headers = new Headers(options.headers || {{}});
+
+            if (!['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method)) {{
+                const csrfToken = getCookie('sqlbench_csrf_token');
+                if (csrfToken) {{
+                    headers.set('X-CSRF-Token', csrfToken);
+                }}
+            }}
+
+            const response = await fetch(url, {{
+                ...options,
+                method,
+                headers,
+                credentials: 'same-origin',
+            }});
+
+            if (response.status === 401 && !url.startsWith('/auth/login')) {{
+                showLoginScreen('Your session has expired. Please sign in again.');
+            }}
+            return response;
+        }}
+
+        async function handleLoginSubmit(event) {{
+            event.preventDefault();
+            if (isLoggingIn) return;
+
+            const usernameInput = document.getElementById('username');
+            const passwordInput = document.getElementById('password');
+            const submitBtn = document.getElementById('loginSubmitBtn');
+            const loginError = document.getElementById('loginError');
+
+            const username = (usernameInput.value || '').trim();
+            const password = passwordInput.value || '';
+
+            if (!username || !password) {{
+                loginError.textContent = 'Please enter both username and password.';
+                loginError.style.display = 'block';
+                return;
+            }}
+
+            isLoggingIn = true;
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Signing in...';
+            loginError.style.display = 'none';
+
+            try {{
+                const body = new URLSearchParams();
+                body.append('username', username);
+                body.append('password', password);
+
+                const response = await fetch('/auth/login', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded' }},
+                    body,
+                    credentials: 'same-origin',
+                }});
+
+                if (!response.ok) {{
+                    let msg = 'Invalid username or password.';
+                    if (response.status === 429) {{
+                        msg = 'Too many login attempts. Please wait and try again.';
+                    }} else if (response.status >= 500) {{
+                        msg = 'Authentication service is temporarily unavailable.';
+                    }}
+                    loginError.textContent = msg;
+                    loginError.style.display = 'block';
+                    return;
+                }}
+
+                const data = await response.json();
+                passwordInput.value = '';
+                showDashboard(data.user);
+                showToast('Signed In', `Welcome back, ${{data.user.username}}`, 'success');
+                await checkExistingJobs();
+            }} catch (error) {{
+                loginError.textContent = 'Network error. Please try again.';
+                loginError.style.display = 'block';
+            }} finally {{
+                isLoggingIn = false;
+                submitBtn.disabled = false;
+                submitBtn.textContent = 'Sign In';
+            }}
+        }}
+
+        async function logout() {{
+            try {{
+                await apiFetch('/auth/logout', {{ method: 'POST' }});
+            }} catch (error) {{
+                console.error('Logout request error:', error);
+            }} finally {{
+                const usernameInput = document.getElementById('username');
+                const passwordInput = document.getElementById('password');
+                if (usernameInput) usernameInput.value = '';
+                if (passwordInput) passwordInput.value = '';
+                showLoginScreen();
+                showToast('Signed Out', 'Your session has been cleared.', 'info');
+            }}
+        }}
+
+        async function checkAuth() {{
+            try {{
+                const response = await fetch('/auth/me', {{ credentials: 'same-origin' }});
+                if (!response.ok) {{
+                    showLoginScreen();
+                    return;
+                }}
+                const user = await response.json();
+                showDashboard(user);
+                await checkExistingJobs();
+            }} catch (error) {{
+                showLoginScreen();
+            }}
+        }}
+
         // Benchmark execution
         let currentJobId = null;
         let pollingInterval = null;
         
         async function runBenchmark() {{
+            if (!currentUser || (currentUser.role !== 'admin' && !currentUser.is_admin)) {{
+                showToast('Forbidden', 'Only administrators can start benchmark runs.', 'error');
+                return;
+            }}
             const btn = document.getElementById('runBenchmarkBtn');
             const progressContainer = document.getElementById('progressContainer');
             const progressFill = document.getElementById('progressFill');
@@ -2343,7 +2495,7 @@ def generate_dashboard_html(
             showToast('Benchmark Started', 'Initializing SQL evaluation environment', 'info');
             
             try {{
-                const response = await fetch('/run-benchmark', {{
+                const response = await apiFetch('/run-benchmark', {{
                     method: 'POST',
                     headers: {{ 'Content-Type': 'application/json' }}
                 }});
@@ -2372,7 +2524,11 @@ def generate_dashboard_html(
                 if (!currentJobId) return;
                 
                 try {{
-                    const response = await fetch(`/status/${{currentJobId}}`);
+                    const response = await apiFetch(`/status/${{currentJobId}}`);
+                    if (!response.ok) {{
+                        if (response.status === 401) return;
+                        throw new Error(`HTTP ${{response.status}}`);
+                    }}
                     const data = await response.json();
                     
                     updateProgress(data);
@@ -2458,7 +2614,7 @@ def generate_dashboard_html(
             
             try {{
                 // Fetch analytics data
-                const response = await fetch('/api/analytics/model-comparison');
+                const response = await apiFetch('/api/analytics/model-comparison');
                 if (!response.ok) {{
                     throw new Error(`HTTP ${{response.status}}: ${{response.statusText}}`);
                 }}
@@ -2677,29 +2833,41 @@ def generate_dashboard_html(
             insightsList.innerHTML = insightsHtml;
         }}
         
-        // Check for existing jobs on page load
-        window.addEventListener('load', async () => {{
+        // Check for existing running jobs (reads nested response.jobs object)
+        async function checkExistingJobs() {{
             try {{
-                const response = await fetch('/jobs');
-                const jobs = await response.json();
+                const response = await apiFetch('/jobs');
+                if (!response.ok) return;
+                const payload = await response.json();
+                const jobsMap = (payload && payload.jobs && typeof payload.jobs === 'object') ? payload.jobs : {{}};
                 
-                // Find running jobs
-                const runningJobs = Object.entries(jobs).filter(([id, job]) => 
-                    job.status === 'running'
+                const runningJobs = Object.entries(jobsMap).filter(([id, job]) => 
+                    job && job.status === 'running'
                 );
                 
                 if (runningJobs.length > 0) {{
-                    const [jobId, jobData] = runningJobs[0];
+                    const [jobId] = runningJobs[0];
                     currentJobId = jobId;
-                    document.getElementById('benchmarkStatus').textContent = '🏃 Resuming benchmark...';
-                    document.getElementById('progressBar').style.display = 'block';
-                    document.getElementById('runBenchmarkBtn').disabled = true;
-                    document.getElementById('runBenchmarkBtn').textContent = '⏳ Running...';
+                    const progressContainer = document.getElementById('progressContainer');
+                    const progressText = document.getElementById('progressText');
+                    const btn = document.getElementById('runBenchmarkBtn');
+                    if (progressContainer) progressContainer.style.display = 'block';
+                    if (progressText) progressText.textContent = 'Resuming benchmark...';
+                    if (btn) {{
+                        btn.disabled = true;
+                        const label = btn.querySelector('span');
+                        if (label) label.textContent = 'Running...';
+                    }}
                     startPolling();
                 }}
             }} catch (error) {{
                 console.log('No existing jobs found');
             }}
+        }}
+
+        // Check authentication status on page load
+        window.addEventListener('load', () => {{
+            checkAuth();
         }});
     </script>
 </body>
@@ -2754,53 +2922,110 @@ async def error_taxonomy_json() -> Dict[str, Any]:
 
 
 @app.get("/health", response_class=JSONResponse)
-async def health() -> Dict[str, str]:
+async def health():
     """
-    Health check endpoint.
-    Returns 200 if service is running.
+    Health check endpoint including live database connectivity verification.
+    Returns 200 when service and database are healthy, 503 otherwise.
     """
-    return {"status": "ok", "service": APP_TITLE}
+    db_ok = check_db_health()
+    if not db_ok:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "service": APP_TITLE, "database": "unavailable"},
+        )
+    return {"status": "ok", "service": APP_TITLE, "database": "ok"}
 
 
 # ── Authentication API ────────────────────────────────────────────────────
 
+def _get_client_ip(request: Request) -> str:
+    """Return best-effort client IP for login rate limiting."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/auth/login", response_class=JSONResponse)
 async def login(
+    request: Request,
+    response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db)
 ) -> Dict[str, Any]:
     """
     Login endpoint for user authentication.
-    Returns JWT access token on success.
+    Sets an HttpOnly JWT cookie + CSRF cookie for browser clients AND returns
+    a Bearer access token for programmatic API clients.
     """
-    user = authenticate_user(db, form_data.username, form_data.password)
-    if not user:
+    client_ip = _get_client_ip(request)
+    username = (form_data.username or "").strip()
+
+    allowed, retry_after = login_rate_limiter.check(client_ip, username)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    user = authenticate_user(db, username, form_data.password)
+    if not user or not user.is_active:
+        login_rate_limiter.record_failure(client_ip, username)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    
+
+    login_rate_limiter.reset_for(client_ip, username)
+
     # Update last login
-    user.last_login = datetime.now()
-    db.commit()
-    
-    # Create access token
+    try:
+        user.last_login = datetime.now()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Authentication could not be completed",
+        )
+
+    # Create access token and CSRF token
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
-        data={"sub": user.username}, expires_delta=access_token_expires
+        data={"sub": user.username, "role": "admin" if user.is_admin else "user"},
+        expires_delta=access_token_expires,
     )
-    
+    csrf_token = generate_csrf_token()
+    set_auth_cookies(response, access_token, csrf_token)
+
     return {
         "access_token": access_token,
         "token_type": "bearer",
-        "user": {
-            "username": user.username,
-            "email": user.email,
-            "is_admin": user.is_admin,
-            "is_active": user.is_active
-        }
+        "csrf_token": csrf_token,
+        "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        "user": serialize_user(user),
     }
+
+
+@app.post("/auth/logout", response_class=JSONResponse)
+async def logout(
+    request: Request,
+    response: Response,
+) -> Dict[str, str]:
+    """
+    Logout the current session: revoke the JWT (cookie or Bearer) and clear
+    authentication and CSRF cookies.
+    """
+    token, source = extract_token_from_request(request)
+    if source == "cookie":
+        # Validate origin/CSRF when logging out via ambient cookie
+        validate_origin_and_csrf(request)
+    if token:
+        revoke_token(token)
+    clear_auth_cookies(response)
+    return {"message": "Logged out successfully"}
 
 
 @app.post("/auth/register", response_class=JSONResponse)
@@ -2813,43 +3038,56 @@ async def register(
 ) -> Dict[str, Any]:
     """
     Register a new user (admin only).
-    Returns user info on success.
+    Always creates a regular 'user' account; privilege escalation via request
+    parameters is not permitted.
     """
+    try:
+        clean_username = validate_username(username)
+        clean_email = validate_email(email)
+        validate_password_strength(password)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
     # Check if username already exists
-    if db.query(User).filter(User.username == username).first():
+    if db.query(User).filter(User.username == clean_username).first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Username already registered"
+            detail="Username already registered",
         )
-    
+
     # Check if email already exists
-    if db.query(User).filter(User.email == email).first():
+    if db.query(User).filter(User.email == clean_email).first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email already registered"
+            detail="Email already registered",
         )
-    
-    # Create new user
+
+    # Create new user (never allow self/param-assigned admin)
     new_user = User(
-        username=username,
-        email=email,
+        username=clean_username,
+        email=clean_email,
         hashed_password=get_password_hash(password),
-        is_admin=False,  # New users are not admins by default
-        is_active=True
+        is_admin=False,
+        is_active=True,
     )
-    
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
-    
+
+    try:
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not create user account",
+        )
+
     return {
         "message": "User created successfully",
-        "user": {
-            "id": new_user.id,
-            "username": new_user.username,
-            "email": new_user.email,
-            "is_admin": new_user.is_admin
-        }
+        "user": serialize_user(new_user),
     }
 
 
@@ -2860,41 +3098,74 @@ async def get_current_user_info(
     """
     Get current authenticated user information.
     """
-    return {
-        "id": current_user.id,
-        "username": current_user.username,
-        "email": current_user.email,
-        "is_admin": current_user.is_admin,
-        "is_active": current_user.is_active,
-        "last_login": current_user.last_login.isoformat() if current_user.last_login else None
-    }
+    return serialize_user(current_user)
 
 
 @app.post("/auth/change-password", response_class=JSONResponse)
 async def change_password(
+    request: Request,
+    response: Response,
     current_password: str = Body(...),
     new_password: str = Body(...),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ) -> Dict[str, str]:
     """
-    Change current user's password.
+    Change current user's password and revoke the active token.
     """
     # Verify current password
     if not authenticate_user(db, current_user.username, current_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Current password is incorrect"
+            detail="Current password is incorrect",
         )
-    
-    # Update password
-    current_user.hashed_password = get_password_hash(new_password)
-    db.commit()
-    
+
+    try:
+        validate_password_strength(new_password)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
+    try:
+        current_user.hashed_password = get_password_hash(new_password)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not update password",
+        )
+
+    # Revoke current token and clear cookies so user re-authenticates
+    token, _ = extract_token_from_request(request)
+    if token:
+        revoke_token(token)
+    clear_auth_cookies(response)
+
     return {"message": "Password changed successfully"}
 
 
-# ── Benchmark Execution API ─────────────────────────────────────────────────
+# ── Benchmark Execution API (Persisted in `benchmark_jobs`) ──────────────────
+
+def _can_access_job_record(job: BenchmarkJob, current_user: User) -> bool:
+    """Return True if the user is an admin or owns the given persisted job."""
+    if current_user.is_admin:
+        return True
+    return job.owner_user_id is not None and job.owner_user_id == current_user.id
+
+
+def _get_accessible_job_record(job_id: str, current_user: User) -> Optional[BenchmarkJob]:
+    """
+    Fetch a persisted BenchmarkJob if it exists and the caller is authorized.
+    Returns None otherwise so callers return 404 without leaking existence.
+    """
+    job = bp.get_job_record(job_id)
+    if not job or not _can_access_job_record(job, current_user):
+        return None
+    return job
+
 
 @app.post("/run-benchmark", response_class=JSONResponse)
 async def run_benchmark(
@@ -2902,103 +3173,111 @@ async def run_benchmark(
     current_user: User = Depends(get_current_admin_user)
 ) -> Dict[str, str]:
     """
-    Start a new benchmark execution in the background.
+    Create a persisted BenchmarkJob and launch background execution.
     Requires admin authentication.
-    Returns job ID for tracking progress.
     """
     job_id = str(uuid.uuid4())
-    
-    # Initialize job
-    jobs[job_id] = {
-        "status": "pending",
-        "created_at": datetime.now().isoformat(),
-        "total_tasks": 0,
-        "completed_tasks": 0,
-        "current_model": "",
-        "current_task": "",
-        "results": None,
-        "error": None
-    }
-    
-    # Add background task
-    background_tasks.add_task(run_benchmark_background, job_id)
-    
+    bp.create_job_record(job_id=job_id, owner_user_id=current_user.id, status="pending")
+    background_tasks.add_task(run_benchmark_background, job_id, current_user.id)
     return {"job_id": job_id}
 
 
 @app.get("/status/{job_id}", response_class=JSONResponse)
-async def get_job_status(job_id: str) -> Dict[str, Any]:
+async def get_job_status(
+    job_id: str,
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
-    Get the current status of a benchmark job.
-    Returns progress information and current task.
+    Get persisted status and progress for a benchmark job.
+    Accessible only to the job owner or an admin (404 otherwise).
     """
-    job = jobs.get(job_id)
+    job = _get_accessible_job_record(job_id, current_user)
     if not job:
         return JSONResponse(
             status_code=404,
-            content={"status": "not_found", "error": "Job not found"}
+            content={"status": "not_found", "error": "Job not found"},
         )
-    
-    # Return copy without sensitive data
+
     response = {
-        "status": job["status"],
-        "total_tasks": job.get("total_tasks", 0),
-        "completed_tasks": job.get("completed_tasks", 0),
-        "current_model": job.get("current_model", ""),
-        "current_task": job.get("current_task", ""),
-        "created_at": job.get("created_at"),
-        "started_at": job.get("started_at"),
-        "completed_at": job.get("completed_at"),
-        "failed_at": job.get("failed_at")
+        "status": job.status,
+        "run_id": job.run_id,
+        "total_tasks": job.total_tasks,
+        "completed_tasks": job.completed_tasks,
+        "current_model": job.current_model or "",
+        "current_task": job.current_task or "",
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "failed_at": job.failed_at.isoformat() if job.failed_at else None,
     }
-    
-    if job["status"] == "failed":
-        response["error"] = job.get("error", "Unknown error")
-    
+
+    if job.status in {"failed", "interrupted"}:
+        response["error"] = sanitize_error_message(job.error_message or "Unknown error")
+
     return response
 
 
 @app.get("/results/{job_id}", response_class=JSONResponse)
-async def get_job_results(job_id: str) -> Dict[str, Any]:
+async def get_job_results(
+    job_id: str,
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
-    Get the results of a completed benchmark job.
-    Returns detailed results for all models and tasks.
+    Get persisted task results for a completed benchmark job.
+    Accessible only to the job owner or an admin (404 otherwise).
     """
-    job = jobs.get(job_id)
+    job = _get_accessible_job_record(job_id, current_user)
     if not job:
         return JSONResponse(
             status_code=404,
-            content={"status": "not_found", "error": "Job not found"}
+            content={"status": "not_found", "error": "Job not found"},
         )
-    
-    if job["status"] != "completed":
+
+    if job.status != "completed":
         return JSONResponse(
             status_code=400,
-            content={"status": "not_completed", "error": "Job not completed yet"}
+            content={"status": "not_completed", "error": "Job not completed yet"},
         )
-    
+
+    results = bp.get_run_task_results_dicts(job.run_id) if job.run_id else []
     return {
-        "job_id": job_id,
-        "status": job["status"],
-        "completed_at": job.get("completed_at"),
-        "results": job.get("results", [])
+        "job_id": job.job_id,
+        "run_id": job.run_id,
+        "status": job.status,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "results": results,
     }
 
 
 @app.get("/jobs", response_class=JSONResponse)
-async def list_jobs() -> Dict[str, Any]:
+async def list_jobs(
+    limit: int = 100,
+    offset: int = 0,
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
-    List all benchmark jobs (for debugging and monitoring).
+    List persisted benchmark jobs.
+    Admins see all jobs; regular users see only their own.
     """
+    bounded_limit = max(1, min(limit, 500))
+    bounded_offset = max(0, offset)
+    records = bp.list_job_records(
+        owner_user_id=current_user.id,
+        is_admin=bool(current_user.is_admin),
+        limit=bounded_limit,
+        offset=bounded_offset,
+    )
     return {
         "jobs": {
-            job_id: {
-                "status": job["status"],
-                "created_at": job.get("created_at"),
-                "total_tasks": job.get("total_tasks", 0),
-                "completed_tasks": job.get("completed_tasks", 0)
+            job.job_id: {
+                "status": job.status,
+                "run_id": job.run_id,
+                "created_at": job.created_at.isoformat() if job.created_at else None,
+                "total_tasks": job.total_tasks,
+                "completed_tasks": job.completed_tasks,
+                "owner_user_id": job.owner_user_id,
             }
-            for job_id, job in jobs.items()
+            for job in records
         }
     }
 
@@ -3006,25 +3285,26 @@ async def list_jobs() -> Dict[str, Any]:
 @app.delete("/jobs/{job_id}", response_class=JSONResponse)
 async def delete_job(
     job_id: str,
-    current_user: User = Depends(get_current_admin_user),
+    current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, str]:
     """
-    Delete a completed or failed job from memory. Admin only.
+    Delete a persisted non-running job.
+    Accessible to the job owner or an admin (404 otherwise).
     """
-    if job_id not in jobs:
+    job = _get_accessible_job_record(job_id, current_user)
+    if not job:
         return JSONResponse(
             status_code=404,
-            content={"error": "Job not found"}
+            content={"error": "Job not found"},
         )
-    
-    job = jobs[job_id]
-    if job["status"] == "running":
+
+    if job.status == "running":
         return JSONResponse(
             status_code=400,
-            content={"error": "Cannot delete running job"}
+            content={"error": "Cannot delete running job"},
         )
-    
-    del jobs[job_id]
+
+    bp.delete_job_record(job_id)
     return {"message": "Job deleted successfully"}
 
 
@@ -3079,11 +3359,11 @@ async def get_db_results(limit: int = 100, offset: int = 0) -> Dict[str, Any]:
             "has_more": offset + limit < total_count
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Database query failed: {str(e)}"}
-        )
+        logger.exception("Failed to query benchmark results", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
     finally:
         db.close()
 
@@ -3099,7 +3379,7 @@ async def get_persistent_leaderboard() -> Dict[str, Any]:
     
     db = SessionLocal()
     try:
-        # Query aggregated results by model
+        # Query aggregated results by model from COMPLETED benchmark runs only
         leaderboard_data = db.query(
             BenchmarkRun.model_name,
             BenchmarkRun.model_id,
@@ -3107,16 +3387,20 @@ async def get_persistent_leaderboard() -> Dict[str, Any]:
             func.count(BenchmarkRun.id).label("total_tasks"),
             func.sum(func.cast(BenchmarkRun.solved, Integer)).label("tasks_solved"),
             func.avg(BenchmarkRun.duration_seconds).label("avg_duration")
-        ).group_by(BenchmarkRun.model_name, BenchmarkRun.model_id)\
+        ).join(BenchmarkSummary, BenchmarkRun.run_id == BenchmarkSummary.run_id)\
+         .filter(BenchmarkSummary.status == "completed")\
+         .group_by(BenchmarkRun.model_name, BenchmarkRun.model_id)\
          .order_by(desc("average_score"))\
          .all()
         
-        # Get difficulty breakdown
+        # Get difficulty breakdown (completed runs only)
         difficulty_data = db.query(
             BenchmarkRun.model_name,
             BenchmarkRun.task_difficulty,
             func.avg(BenchmarkRun.episode_score).label("avg_score")
-        ).group_by(BenchmarkRun.model_name, BenchmarkRun.task_difficulty)\
+        ).join(BenchmarkSummary, BenchmarkRun.run_id == BenchmarkSummary.run_id)\
+         .filter(BenchmarkSummary.status == "completed")\
+         .group_by(BenchmarkRun.model_name, BenchmarkRun.task_difficulty)\
          .all()
         
         # Build difficulty breakdown dict
@@ -3147,11 +3431,11 @@ async def get_persistent_leaderboard() -> Dict[str, Any]:
             "source": "database"
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Leaderboard query failed: {str(e)}"}
-        )
+        logger.exception("Failed to query persistent leaderboard", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
     finally:
         db.close()
 
@@ -3188,11 +3472,11 @@ async def get_benchmark_runs() -> Dict[str, Any]:
             "total_runs": len(runs_data)
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Runs query failed: {str(e)}"}
-        )
+        logger.exception("Failed to query benchmark runs", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
     finally:
         db.close()
 
@@ -3246,11 +3530,11 @@ async def get_run_results(run_id: str) -> Dict[str, Any]:
             "total_results": len(results_data)
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Run results query failed: {str(e)}"}
-        )
+        logger.exception("Failed to query benchmark run results", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
     finally:
         db.close()
 
@@ -3278,11 +3562,11 @@ async def get_model_comparison_analytics() -> Dict[str, Any]:
         
         return analytics_response
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Analytics generation failed: {str(e)}"}
-        )
+        logger.exception("Failed to generate model comparison analytics", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/analytics/timeseries", response_class=JSONResponse)
@@ -3307,11 +3591,11 @@ async def get_model_timeseries() -> Dict[str, Any]:
             }
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Time-series data fetch failed: {str(e)}"}
-        )
+        logger.exception("Failed to fetch analytics time-series data", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/analytics/insights", response_class=JSONResponse)
@@ -3333,11 +3617,11 @@ async def get_model_insights() -> Dict[str, Any]:
             "summary": insights_response["summary"]
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Insights generation failed: {str(e)}"}
-        )
+        logger.exception("Failed to generate model insights", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/analytics/model/{model_name}", response_class=JSONResponse)
@@ -3384,27 +3668,28 @@ async def get_model_analytics(model_name: str) -> Dict[str, Any]:
             "generated_at": datetime.now().isoformat()
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Model analytics failed: {str(e)}"}
-        )
+        logger.exception("Failed to generate model analytics", exc_info=e)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 # ── OpenEnv Core API ───────────────────────────────────────────────────────
 
-def _check_session_ownership(session, current_user: User) -> None:
+def _session_owner_predicate(current_user: User):
     """
-    IDOR guard: admins may access any session; regular users may only
-    access sessions they own (matched by username).
+    Build an ownership predicate for session access.
+    Admins are explicitly authorized to manage sessions; regular users may
+    only access sessions bound to their own authenticated identity.
     """
-    if current_user.is_admin:
-        return
-    if session.user_id != current_user.username:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access to this session is forbidden",
-        )
+    def _is_owner(session) -> bool:
+        if current_user.is_admin:
+            return True
+        if session.owner_id is not None:
+            return session.owner_id == current_user.id
+        return session.user_id == current_user.username
+    return _is_owner
 
 
 # Session-based API (Recommended for production)
@@ -3416,15 +3701,24 @@ async def create_session(
     """
     Create a new session with an isolated environment.
 
-    Each session has its own environment instance with no shared state.
-    Use the returned session_id for subsequent API calls.
-    Requires authentication; the session is owned by the caller.
-    Returns 429 when the server is at its session capacity.
+    Each session has its own environment instance and in-memory SQLite DB.
+    Requires authentication; ownership is bound to the caller's identity.
+    Returns 429 when global or per-user session capacity is reached.
     """
     try:
-        session_id = session_manager.create_session(user_id=current_user.username, seed=seed)
+        session_id = await asyncio.to_thread(
+            session_manager.create_session,
+            user_id=current_user.username,
+            seed=seed,
+            owner_id=current_user.id,
+        )
     except SessionLimitExceeded as e:
         return JSONResponse(status_code=429, content={"detail": str(e)})
+    except Exception:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Failed to initialize session environment"},
+        )
     return {"session_id": session_id}
 
 
@@ -3435,24 +3729,25 @@ async def session_reset(
     current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """
-    Reset the environment for a specific task within a session.
-
-    Uses session-based isolation - each session has its own environment.
+    Reset the environment for a specific task within an isolated session.
     """
-    session = session_manager.get_session(session_id)
-    if not session:
-        return JSONResponse(
-            status_code=404,
-            content={"detail": f"Session {session_id} not found or expired"}
-        )
-    _check_session_ownership(session, current_user)
+    owner_check = _session_owner_predicate(current_user)
+
+    def _do_reset():
+        with session_manager.use_session(session_id, owner_check=owner_check) as session:
+            return session.env.reset(task_id=task_id).model_dump()
 
     try:
-        with session.lock:
-            obs = session.env.reset(task_id=task_id)
-        return obs.model_dump()
+        return await asyncio.to_thread(_do_reset)
+    except (SessionNotFoundError, SessionAccessDeniedError):
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"Session {session_id} not found or expired"},
+        )
     except ValueError as e:
         return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception:
+        return JSONResponse(status_code=500, content={"detail": "Failed to reset session"})
 
 
 @app.post("/session/{session_id}/step", response_class=JSONResponse)
@@ -3462,28 +3757,28 @@ async def session_step(
     current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """
-    Execute a SQL action within a session.
-
-    Uses session-based isolation - each session has its own environment.
+    Execute a SQL action within an isolated session.
     """
-    session = session_manager.get_session(session_id)
-    if not session:
-        return JSONResponse(
-            status_code=404,
-            content={"detail": f"Session {session_id} not found or expired"}
-        )
-    _check_session_ownership(session, current_user)
+    owner_check = _session_owner_predicate(current_user)
 
-    try:
+    def _do_step():
         action = SQLAction(query=query)
-        with session.lock:
+        with session_manager.use_session(session_id, owner_check=owner_check) as session:
             obs, reward, done, info = session.env.step(action)
         return {
             "observation": obs.model_dump(),
             "reward": reward.model_dump(),
             "done": done,
-            "info": info
+            "info": info,
         }
+
+    try:
+        return await asyncio.to_thread(_do_step)
+    except (SessionNotFoundError, SessionAccessDeniedError):
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"Session {session_id} not found or expired"},
+        )
     except Exception:
         # Sanitized: never leak internals or tracebacks to the client
         return JSONResponse(status_code=400, content={"detail": "Invalid step request"})
@@ -3495,28 +3790,27 @@ async def session_get_state(
     current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """
-    Get the current environment state within a session.
-
-    Uses session-based isolation - each session has its own environment.
-    Returns public state (ground truth is NOT exposed).
+    Get the current public environment state within an isolated session.
+    Ground truth is never exposed.
     """
-    session = session_manager.get_session(session_id)
-    if not session:
-        return JSONResponse(
-            status_code=404,
-            content={"detail": f"Session {session_id} not found or expired"}
-        )
-    _check_session_ownership(session, current_user)
+    owner_check = _session_owner_predicate(current_user)
+
+    def _do_state():
+        with session_manager.use_session(session_id, owner_check=owner_check) as session:
+            return session.env.state().model_dump()
 
     try:
-        with session.lock:
-            state = session.env.state()
+        return await asyncio.to_thread(_do_state)
+    except (SessionNotFoundError, SessionAccessDeniedError):
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"Session {session_id} not found or expired"},
+        )
     except RuntimeError:
         return JSONResponse(
             status_code=400,
-            content={"detail": f"Session {session_id} environment not initialized; call reset first"}
+            content={"detail": f"Session {session_id} environment not initialized; call reset first"},
         )
-    return state.model_dump()
 
 
 @app.delete("/session/{session_id}", response_class=JSONResponse)
@@ -3525,26 +3819,34 @@ async def delete_session(
     current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, str]:
     """
-    Delete a session and cleanup its environment.
-
-    Releases resources associated with the session. Requires ownership
-    (or admin).
+    Safely delete a session and release its environment after any in-flight
+    operations complete. Accessible to owner or admin. Returns 404 for
+    inaccessible or nonexistent session IDs.
     """
-    session = session_manager.get_session(session_id)
-    if not session:
+    owner_check = _session_owner_predicate(current_user)
+    try:
+        deleted = await asyncio.to_thread(
+            session_manager.delete_session,
+            session_id,
+            owner_check,
+        )
+    except SessionAccessDeniedError:
         return JSONResponse(
             status_code=404,
-            content={"detail": f"Session {session_id} not found or expired"}
+            content={"detail": f"Session {session_id} not found or expired"},
         )
-    _check_session_ownership(session, current_user)
+    except SessionCleanupError:
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Session closed, but environment cleanup encountered an error"},
+        )
 
-    deleted = session_manager.delete_session(session_id)
     if not deleted:
         return JSONResponse(
             status_code=404,
-            content={"detail": f"Session {session_id} not found"}
+            content={"detail": f"Session {session_id} not found or expired"},
         )
-    
+
     return {"message": f"Session {session_id} deleted successfully"}
 
 
@@ -3553,16 +3855,15 @@ async def list_sessions(
     current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """
-    List active sessions (for debugging/monitoring).
-
+    List active sessions.
     Admins see all sessions; regular users see only their own.
-    Returns session metadata without exposing internal state.
     """
-    sessions = session_manager.get_all_sessions()
+    owner_check = _session_owner_predicate(current_user)
+    sessions = await asyncio.to_thread(session_manager.get_all_sessions)
     session_info = []
 
     for sid, session in sessions.items():
-        if not current_user.is_admin and session.user_id != current_user.username:
+        if not owner_check(session):
             continue
         session_info.append({
             "session_id": sid,
@@ -3570,7 +3871,7 @@ async def list_sessions(
             "created_at": session.created_at.isoformat(),
             "last_activity": session.last_activity.isoformat(),
         })
-    
+
     return {
         "count": len(session_info),
         "sessions": session_info,
@@ -3578,20 +3879,31 @@ async def list_sessions(
 
 
 # Legacy Global API (Deprecated - Use session-based API instead)
+# Disabled by default in production to prevent cross-user interference.
+def _require_legacy_global_enabled() -> None:
+    if not _legacy_global_endpoints_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Legacy global environment endpoints are disabled. Use /session/create instead.",
+        )
+
+
 @app.post("/reset", response_class=JSONResponse)
 async def reset(
     task_id: Optional[str] = Body(None, embed=True),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(get_current_admin_user),
 ) -> Dict[str, Any]:
     """
     Reset the environment for a specific task.
 
-    DEPRECATED: This uses a global environment instance.
+    DEPRECATED: Uses a shared global environment instance. Disabled in
+    production by default and restricted to admins when explicitly enabled.
     Use /session/create and /session/{session_id}/reset for session isolation.
     """
+    _require_legacy_global_enabled()
     try:
         with _legacy_env_lock:
-            obs = env.reset(task_id=task_id)
+            obs = _get_legacy_env().reset(task_id=task_id)
         return obs.model_dump()
     except ValueError as e:
         return JSONResponse(status_code=400, content={"detail": str(e)})
@@ -3600,18 +3912,20 @@ async def reset(
 @app.post("/step", response_class=JSONResponse)
 async def step(
     query: str = Body(..., embed=True),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(get_current_admin_user),
 ) -> Dict[str, Any]:
     """
     Execute a SQL action and return the result.
 
-    DEPRECATED: This uses a global environment instance.
+    DEPRECATED: Uses a shared global environment instance. Disabled in
+    production by default and restricted to admins when explicitly enabled.
     Use /session/create and /session/{session_id}/step for session isolation.
     """
+    _require_legacy_global_enabled()
     try:
         action = SQLAction(query=query)
         with _legacy_env_lock:
-            obs, reward, done, info = env.step(action)
+            obs, reward, done, info = _get_legacy_env().step(action)
         return {
             "observation": obs.model_dump(),
             "reward": reward.model_dump(),
@@ -3625,16 +3939,18 @@ async def step(
 
 @app.get("/state", response_class=JSONResponse)
 async def get_state(
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(get_current_admin_user),
 ) -> Dict[str, Any]:
     """
     Get the current environment state (including ground truth for debugging).
 
-    DEPRECATED: This uses a global environment instance.
+    DEPRECATED: Uses a shared global environment instance. Disabled in
+    production by default and restricted to admins when explicitly enabled.
     Use /session/create and /session/{session_id}/state for session isolation.
     """
+    _require_legacy_global_enabled()
     with _legacy_env_lock:
-        state = env.state()
+        state = _get_legacy_env().state()
     return state.model_dump()
 
 

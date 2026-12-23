@@ -228,14 +228,95 @@ Configure models in `benchmark/models.yaml`. All models use a single
 
 ---
 
+## Authentication & Admin Bootstrap
+
+The dashboard and protected API endpoints require authentication.
+
+- **Browser dashboard:** Uses `HttpOnly` JWT cookies (`sqlbench_access_token`) with double-submit CSRF protection (`sqlbench_csrf_token` cookie + `X-CSRF-Token` header) and `Origin` validation against `ALLOWED_ORIGINS`. Cookies set `Secure=true` automatically when `ENV=production`.
+- **Programmatic API clients:** Pass the JWT returned by `POST /auth/login` as `Authorization: Bearer <token>`.
+- **Fail-closed secret:** `SECRET_KEY` must be at least 32 characters outside `ENV=test`.
+- **No default admin credentials:** `ALLOW_DEFAULT_ADMIN` is disabled by default.
+
+### Create the First Administrator
+
+On a fresh database, run the one-time CLI bootstrap command:
+
+```bash
+python bootstrap_admin.py --username admin --email admin@example.com
+```
+
+You will be prompted securely for a password (minimum 8 characters). Duplicate administrator creation is blocked automatically.
+
+For non-interactive deployments (reading from a secret manager via stdin):
+
+```bash
+printf '%s\n' "$ADMIN_PASSWORD" | python bootstrap_admin.py \
+  --username admin --email admin@example.com --password-stdin
+```
+
+### Auth & Job API Endpoints
+
+| Endpoint | Access | Notes |
+|---|---|---|
+| `POST /auth/login` | Public (rate-limited) | Sets HttpOnly JWT + CSRF cookies and returns Bearer token |
+| `POST /auth/logout` | Authenticated / cookie | Revokes JWT (`jti`) and clears auth/CSRF cookies |
+| `GET /auth/me` | Authenticated | Returns current user profile and role (`admin` / `user`) |
+| `POST /auth/register` | Admin only | Creates a regular `user` account (no self-assigned admin) |
+| `POST /auth/change-password` | Authenticated | Updates password and revokes current token |
+| `POST /run-benchmark` | Admin only | Launches benchmark job and records creator ownership |
+| `GET /jobs` | Authenticated | Returns `{"jobs": {...}}` scoped to owner (or all for admin) |
+| `GET /status/{job_id}` | Owner or admin | Returns sanitized job status (`404` if inaccessible) |
+| `GET /results/{job_id}` | Owner or admin | Returns job results (`404` if inaccessible) |
+| `DELETE /jobs/{job_id}` | Owner or admin | Deletes non-running job (`404` if inaccessible) |
+
+### Session Isolation & Lifecycle
+
+Each session created via `POST /session/create` gets an independent `SQLQueryEnv` instance and its own in-memory SQLite database, identified by a cryptographically secure token (`secrets.token_urlsafe(32)`) and bound to the authenticated caller's `owner_id`.
+
+| Endpoint | Access | Notes |
+|---|---|---|
+| `POST /session/create` | Authenticated | Creates an isolated session (enforces `MAX_SESSIONS` and `MAX_SESSIONS_PER_USER`) |
+| `POST /session/{id}/reset` | Owner or admin | Resets only this session (`404` if inaccessible/expired/closing) |
+| `POST /session/{id}/step` | Owner or admin | Serialized per session; independent sessions run concurrently |
+| `GET /session/{id}/state` | Owner or admin | Returns public state (ground truth excluded) |
+| `DELETE /session/{id}` | Owner or admin | Transitions `ACTIVE → CLOSING → CLOSED`, drains in-flight ops, closes once |
+| `GET /sessions` | Authenticated | Own active sessions for users; all for admins |
+
+- **Lifecycle & expiration:** Sessions transition through `ACTIVE → CLOSING → CLOSED`. Expiration uses a monotonic clock (`SESSION_TIMEOUT_MINUTES`, default `30`). Both manual deletion and periodic cleanup mark the session `CLOSING`, remove it from the active registry, wait for in-flight operations to finish, and close the environment strictly once.
+- **Process model & restarts:** Sessions live in process memory. This supports a **single application worker process**; restarting the server clears all active sessions. Multi-worker deployments require sticky routing or an external shared session store.
+
+### Database & Migrations (Alembic)
+
+- **Production:** Set `DATABASE_URL` to a PostgreSQL URL (`postgresql://...`). Production fails closed if `DATABASE_URL` is missing or points to SQLite.
+- **Development / Testing:** Defaults to file-backed SQLite (`sqlite:///./benchmark.db`) with foreign-key enforcement (`PRAGMA foreign_keys=ON`) and WAL mode. `StaticPool` is used only for in-memory SQLite test databases.
+- **Pool settings:** `DB_POOL_SIZE` (`5`), `DB_MAX_OVERFLOW` (`10`), `DB_POOL_TIMEOUT` (`30`), `DB_POOL_RECYCLE` (`1800`), `DB_ECHO` (`false`).
+
+Run migrations once during deployment (not concurrently across workers):
+
+```bash
+alembic upgrade head
+alembic current
+alembic history
+alembic revision --autogenerate -m "migration_description"
+```
+
+The initial migration (`0001_initial_schema`) is safe for both fresh databases and existing legacy SQLite installations — it never drops existing tables or deletes rows.
+
+### Legacy Global Endpoints
+
+The shared global environment endpoints (`POST /reset`, `POST /step`, `GET /state`) are **disabled by default in production** (`ENV=production`) and restricted to admins when explicitly enabled with `ENABLE_LEGACY_GLOBAL_ENDPOINTS=true` in development. Use the isolated session-based API (`/session/create`, `/session/{id}/reset`, `/session/{id}/step`, `/session/{id}/state`, `DELETE /session/{id}`) instead.
+
+---
+
 ## Dashboard
 
 ```bash
+export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python bootstrap_admin.py --username admin --email admin@example.com
 python server.py          # http://localhost:7860
 ```
 
-Shows leaderboard, per-difficulty bar charts, and error taxonomy. Requires
-`benchmark_output/` to be populated first.
+Shows leaderboard, per-difficulty bar charts, error taxonomy, and admin benchmark execution controls behind login. Requires `benchmark_output/` to be populated first for historical charts.
 
 ---
 
@@ -244,8 +325,17 @@ Shows leaderboard, per-difficulty bar charts, and error taxonomy. Requires
 ```bash
 docker build -t sql-query-env .
 docker run -p 7860:7860 \
+  -e ENV=production \
+  -e SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')" \
+  -e ALLOWED_ORIGINS="https://your-dashboard.example.com" \
   -e OPENROUTER_API_KEY="sk-or-v1-..." \
   sql-query-env
+```
+
+To bootstrap the first admin inside a running container:
+
+```bash
+docker exec -it <container> python bootstrap_admin.py --username admin --email admin@example.com
 ```
 
 ---

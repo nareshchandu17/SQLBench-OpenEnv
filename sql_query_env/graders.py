@@ -202,11 +202,15 @@ def compute_task_score(
 
 def result_to_table(
     result: Optional[Sequence[Dict[str, Any]]],
+    columns: Optional[Sequence[str]] = None,
 ) -> Tuple[List[str], List[List[Any]]]:
-    """Convert a list-of-dicts query result into (columns, rows)."""
+    """
+    Convert a list-of-dicts query result into (columns, rows).
+    When explicit `columns` are provided, preserves them even for 0-row results.
+    """
     if not result:
-        return [], []
-    cols = list(result[0].keys())
+        return (list(columns) if columns is not None else []), []
+    cols = list(columns) if columns is not None else list(result[0].keys())
     rows = [[row.get(c) for c in cols] for row in result]
     return cols, rows
 
@@ -255,25 +259,30 @@ def compute_task_score_dicts(
     query: str = "",
     ground_truth_query: str = "",
     require_order: Optional[bool] = None,
+    pred_cols: Optional[Sequence[str]] = None,
+    gt_cols: Optional[Sequence[str]] = None,
 ) -> dict:
     """
     Adapter around compute_task_score for DatabaseManager's list-of-dicts
-    result format. Returns the same grade dict.
+    result format. Accepts optional explicit `pred_cols` / `gt_cols` so
+    0-row result schemas are preserved (falls back to dict-key inference).
     """
-    pred_cols, pred_rows = result_to_table(agent_result)
-    gt_cols, gt_rows = result_to_table(expected_result)
+    resolved_pred_cols, pred_rows = result_to_table(agent_result, columns=pred_cols)
+    resolved_gt_cols, gt_rows = result_to_table(expected_result, columns=gt_cols)
     ordered = (
         _has_top_level_order_by(ground_truth_query)
         if require_order is None
         else require_order
     )
-    pred_cols, pred_rows = _align_pred_to_gt(pred_cols, pred_rows, gt_cols, ordered)
+    resolved_pred_cols, pred_rows = _align_pred_to_gt(
+        resolved_pred_cols, pred_rows, resolved_gt_cols, ordered
+    )
     return compute_task_score(
         query=query,
-        pred_cols=pred_cols,
+        pred_cols=resolved_pred_cols,
         pred_rows=pred_rows,
         gt_query=ground_truth_query,
-        gt_cols=gt_cols,
+        gt_cols=resolved_gt_cols,
         gt_rows=gt_rows,
         error_message=error_message,
         require_order=ordered,
