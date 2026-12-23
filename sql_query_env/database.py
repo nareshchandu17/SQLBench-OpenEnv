@@ -26,7 +26,10 @@ class DatabaseManager:
         if self._conn:
             self._conn.close()
         
-        self._conn = sqlite3.connect(":memory:")
+        # check_same_thread=False is safe here: every DatabaseManager is owned
+        # by a single SQLQueryEnv, and all access is serialized by the
+        # per-session lock in server/session_manager.py.
+        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         
         cursor = self._conn.cursor()

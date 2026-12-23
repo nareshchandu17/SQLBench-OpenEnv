@@ -17,6 +17,7 @@ import os
 import json
 import uuid
 import asyncio
+import threading
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from datetime import datetime
@@ -29,7 +30,7 @@ from dataclasses import asdict
 from sql_query_env.environment import SQLQueryEnv
 from sql_query_env.models import SQLAction
 from sql_query_env.tasks import TASKS, TASK_INDEX
-from server.session_manager import session_manager
+from server.session_manager import session_manager, SessionLimitExceeded
 
 # Database imports
 from database import init_db, get_db
@@ -82,6 +83,9 @@ app.add_middleware(
 # NOTE: The global env is kept for backward compatibility but should not be used.
 # New code should use session_manager for session-based isolation.
 env = SQLQueryEnv(seed=42)
+
+# Serializes access to the legacy global env across concurrent requests
+_legacy_env_lock = threading.Lock()
 
 # ── Job Store for Background Benchmark Execution ───────────────────────
 
@@ -3415,8 +3419,12 @@ async def create_session(
     Each session has its own environment instance with no shared state.
     Use the returned session_id for subsequent API calls.
     Requires authentication; the session is owned by the caller.
+    Returns 429 when the server is at its session capacity.
     """
-    session_id = session_manager.create_session(user_id=current_user.username, seed=seed)
+    try:
+        session_id = session_manager.create_session(user_id=current_user.username, seed=seed)
+    except SessionLimitExceeded as e:
+        return JSONResponse(status_code=429, content={"detail": str(e)})
     return {"session_id": session_id}
 
 
@@ -3440,7 +3448,8 @@ async def session_reset(
     _check_session_ownership(session, current_user)
 
     try:
-        obs = session.env.reset(task_id=task_id)
+        with session.lock:
+            obs = session.env.reset(task_id=task_id)
         return obs.model_dump()
     except ValueError as e:
         return JSONResponse(status_code=400, content={"detail": str(e)})
@@ -3467,17 +3476,17 @@ async def session_step(
 
     try:
         action = SQLAction(query=query)
-        obs, reward, done, info = session.env.step(action)
+        with session.lock:
+            obs, reward, done, info = session.env.step(action)
         return {
             "observation": obs.model_dump(),
             "reward": reward.model_dump(),
             "done": done,
             "info": info
         }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception:
+        # Sanitized: never leak internals or tracebacks to the client
+        return JSONResponse(status_code=400, content={"detail": "Invalid step request"})
 
 
 @app.get("/session/{session_id}/state", response_class=JSONResponse)
@@ -3499,7 +3508,14 @@ async def session_get_state(
         )
     _check_session_ownership(session, current_user)
 
-    state = session.env.state()
+    try:
+        with session.lock:
+            state = session.env.state()
+    except RuntimeError:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": f"Session {session_id} environment not initialized; call reset first"}
+        )
     return state.model_dump()
 
 
@@ -3563,52 +3579,62 @@ async def list_sessions(
 
 # Legacy Global API (Deprecated - Use session-based API instead)
 @app.post("/reset", response_class=JSONResponse)
-async def reset(task_id: Optional[str] = Body(None, embed=True)) -> Dict[str, Any]:
+async def reset(
+    task_id: Optional[str] = Body(None, embed=True),
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
     Reset the environment for a specific task.
-    
+
     DEPRECATED: This uses a global environment instance.
     Use /session/create and /session/{session_id}/reset for session isolation.
     """
     try:
-        obs = env.reset(task_id=task_id)
+        with _legacy_env_lock:
+            obs = env.reset(task_id=task_id)
         return obs.model_dump()
     except ValueError as e:
         return JSONResponse(status_code=400, content={"detail": str(e)})
 
 
 @app.post("/step", response_class=JSONResponse)
-async def step(query: str = Body(..., embed=True)) -> Dict[str, Any]:
+async def step(
+    query: str = Body(..., embed=True),
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
     Execute a SQL action and return the result.
-    
+
     DEPRECATED: This uses a global environment instance.
     Use /session/create and /session/{session_id}/step for session isolation.
     """
     try:
         action = SQLAction(query=query)
-        obs, reward, done, info = env.step(action)
+        with _legacy_env_lock:
+            obs, reward, done, info = env.step(action)
         return {
             "observation": obs.model_dump(),
             "reward": reward.model_dump(),
             "done": done,
             "info": info
         }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception:
+        # Sanitized: never leak internals or tracebacks to the client
+        return JSONResponse(status_code=400, content={"detail": "Invalid step request"})
 
 
 @app.get("/state", response_class=JSONResponse)
-async def get_state() -> Dict[str, Any]:
+async def get_state(
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
     Get the current environment state (including ground truth for debugging).
-    
+
     DEPRECATED: This uses a global environment instance.
     Use /session/create and /session/{session_id}/state for session isolation.
     """
-    state = env.state()
+    with _legacy_env_lock:
+        state = env.state()
     return state.model_dump()
 
 
