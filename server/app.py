@@ -3942,16 +3942,22 @@ async def get_state(
     current_user: User = Depends(get_current_admin_user),
 ) -> Dict[str, Any]:
     """
-    Get the current environment state (including ground truth for debugging).
+    Get the current public environment state (ground truth is NOT exposed).
 
     DEPRECATED: Uses a shared global environment instance. Disabled in
     production by default and restricted to admins when explicitly enabled.
     Use /session/create and /session/{session_id}/state for session isolation.
     """
     _require_legacy_global_enabled()
-    with _legacy_env_lock:
-        state = _get_legacy_env().state()
-    return state.model_dump()
+    try:
+        with _legacy_env_lock:
+            state = _get_legacy_env().state()
+        return state.model_dump()
+    except RuntimeError:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Environment not initialized; call reset first"},
+        )
 
 
 @app.get("/tasks", response_class=JSONResponse)

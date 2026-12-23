@@ -176,3 +176,34 @@ def test_cors_allows_dev_origin(client):
     r = client.get("/health", headers={"Origin": "http://localhost:3000"})
     assert r.status_code == 200
     assert r.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_unauthorized_session_state_does_not_refresh_activity(client):
+    from server.session_manager import session_manager
+
+    alice = _token(client, "alice")
+    bob = _token(client, "bob")
+
+    sid = client.post("/session/create", json={}, headers=alice).json()["session_id"]
+    sess = session_manager.get_session(sid, touch=False)
+    assert sess is not None
+    before_activity = sess.last_activity
+    before_mono = sess.last_activity_monotonic
+
+    r = client.get(f"/session/{sid}/state", headers=bob)
+    assert r.status_code == 404  # non-leakage IDOR response
+
+    assert sess.last_activity == before_activity
+    assert sess.last_activity_monotonic == before_mono
+    client.delete(f"/session/{sid}", headers=alice)
+
+
+def test_legacy_state_before_reset_returns_400(client, monkeypatch):
+    import server.app as server_app_module
+
+    monkeypatch.setenv("ENABLE_LEGACY_GLOBAL_ENDPOINTS", "true")
+    monkeypatch.setattr(server_app_module, "_legacy_env", None)
+
+    admin = _token(client, "admin1")
+    r = client.get("/state", headers=admin)
+    assert r.status_code == 400

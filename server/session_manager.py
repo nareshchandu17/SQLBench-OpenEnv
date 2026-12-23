@@ -237,11 +237,20 @@ class SessionManager:
     ) -> str:
         """
         Create a new isolated session atomically respecting capacity limits.
+        If global capacity is reached, evicts expired sessions once and retries
+        before raising SessionLimitExceeded.
         Environment initialization runs outside `self.lock`. If initialization
         fails, the reservation is released and no partial session is registered.
         """
-        with self.lock:
-            owner_key = self._reserve_slot_locked(user_id, owner_id)
+        try:
+            with self.lock:
+                owner_key = self._reserve_slot_locked(user_id, owner_id)
+        except SessionLimitExceeded:
+            cleaned = self.cleanup_expired_sessions()
+            if cleaned <= 0:
+                raise
+            with self.lock:
+                owner_key = self._reserve_slot_locked(user_id, owner_id)
 
         env: Optional[SQLQueryEnv] = None
         registered = False
@@ -416,9 +425,10 @@ class SessionManager:
             if persist_act:
                 self._persist_activity(session_id)
 
-    def get_session(self, session_id: str) -> Optional[Session]:
+    def get_session(self, session_id: str, touch: bool = True) -> Optional[Session]:
         """
         Backward-compatible lookup for an active, non-expired session.
+        Pass `touch=False` when checking ownership before refreshing activity.
         Prefer `use_session()` for any operation that touches `session.env`
         so deletion/expiration cannot race with execution.
         """
@@ -432,7 +442,8 @@ class SessionManager:
                 if session.in_flight == 0:
                     expired_to_close = self._begin_close_locked(session_id)
                 return None
-            session.update_activity(now_mono)
+            if touch:
+                session.update_activity(now_mono)
 
         if expired_to_close is not None:
             self._finalize_close(expired_to_close)

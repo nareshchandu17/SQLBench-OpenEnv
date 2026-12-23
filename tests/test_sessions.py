@@ -141,6 +141,22 @@ class TestSessionLifecycle:
         session = manager.get_session("invalid-id")
         assert session is None
 
+    def test_create_session_evicts_expired_before_limit_error(self):
+        """At max_sessions, an expired session is evicted instead of raising SessionLimitExceeded."""
+        import time
+
+        manager = SessionManager(session_timeout_minutes=1, max_sessions=1, max_sessions_per_user=1)
+        manager.session_timeout_seconds = 0.05
+
+        old_sid = manager.create_session(user_id="user_a", seed=1)
+        time.sleep(0.1)
+
+        new_sid = manager.create_session(user_id="user_b", seed=2)
+        assert new_sid != old_sid
+        assert manager.get_session(old_sid) is None
+        assert manager.get_session(new_sid) is not None
+        manager.delete_session(new_sid)
+
 
 class TestDatabaseStateIsolation:
     """Test that database state is isolated between sessions."""

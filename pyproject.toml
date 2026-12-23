@@ -1,6 +1,6 @@
 [project]
 name = "sql-query-env"
-version = "0.1.0"
+version = "1.1.0"
 description = "OpenEnv benchmark for evaluating LLM agents on SQL debugging and query optimization tasks."
 authors = [
   { name="Naresh Chandu" }

@@ -208,29 +208,10 @@ def create_sandbox_authorizer() -> callable:
 
 def is_query_safe(query: str) -> Tuple[bool, Optional[str]]:
     """
-    Comprehensive safety check combining AST validation and execution-time protection.
-    
-    Args:
-        query: SQL query to validate
-        
-    Returns:
-        (is_safe, error_message)
+    Comprehensive safety check delegating to strict AST validation.
+    (Multi-statement rejection is enforced inside validate_sql_ast.)
     """
-    # Layer 1: AST-based validation
-    is_valid, error = validate_sql_ast(query)
-    if not is_valid:
-        return False, error
-    
-    # Layer 2: Check for multiple statements (potential for injection).
-    # Comment-only "statements" (e.g. trailing SQL comments) don't count.
-    statements = [
-        s for s in sqlparse.parse(query)
-        if _meaningful_tokens(s)
-    ]
-    if len(statements) > 1:
-        return False, "Multiple statements not permitted"
-
-    return True, None
+    return validate_sql_ast(query)
 
 
 def is_security_block(query: str, error_message: str) -> bool:

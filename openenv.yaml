@@ -48,7 +48,7 @@ action_space:
   properties:
     query:
       type: string
-      description: "A SQL SELECT statement — only SELECT is permitted"
+      description: "A SQL SELECT or WITH (CTE) statement — only SELECT and WITH are permitted"
 
 reward_space:
   type: object
@@ -96,7 +96,7 @@ tasks:
   - id: ecommerce_supply_chain
     name: "Complex E-commerce Debugging"
     difficulty: hard
-    description: "Debug a complex triple-join query involving users, orders, and products with aggregation filters."
+    description: "Debug a complex triple-join query involving users, orders, and order_items with aggregation filters."
     max_steps: 12
 
 tags:
