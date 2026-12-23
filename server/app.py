@@ -13,6 +13,7 @@ Serves:
 
 from datetime import timedelta
 from benchmark.models import serialize_extra_data
+import os
 import json
 import uuid
 import asyncio
@@ -54,13 +55,24 @@ OUTPUT_DIR = Path("benchmark_output")
 app = FastAPI(
     title=APP_TITLE,
     description="Interactive benchmark dashboard for SQL query debugging environment",
-    version="1.0.0",
+    version="1.1.0",
 )
 
-# Enable CORS for Hugging Face Spaces
+# ── CORS ────────────────────────────────────────────────────────────────────
+# Explicit allowlist from ALLOWED_ORIGINS (comma-separated). In dev, defaults
+# to localhost origins; in production an unset allowlist fails closed.
+_ENV_NAME = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").lower()
+_allowed = os.getenv("ALLOWED_ORIGINS", "")
+if _allowed:
+    ALLOWED_ORIGINS = [o.strip() for o in _allowed.split(",") if o.strip()]
+elif _ENV_NAME == "production":
+    ALLOWED_ORIGINS = []
+else:
+    ALLOWED_ORIGINS = ["http://localhost:3000", "http://localhost:7860"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -83,12 +95,15 @@ async def startup_event():
     init_db()
     print("✅ Database initialized")
     
-    # Create default admin user if no users exist
+    # Create default admin user only when explicitly enabled.
+    # Credentials are never printed to stdout.
     db = next(get_db())
-    admin = create_default_admin(db)
-    if admin:
-        print(f"✅ Default admin created: {admin.username} / password: admin")
-        print("⚠️  Change default password in production!")
+    try:
+        admin = create_default_admin(db)
+        if admin:
+            print("Default admin user created (credentials not logged; set a new password)")
+    finally:
+        db.close()
     
     # Start background task for session cleanup
     asyncio.create_task(session_cleanup_task())
@@ -2985,9 +3000,12 @@ async def list_jobs() -> Dict[str, Any]:
 
 
 @app.delete("/jobs/{job_id}", response_class=JSONResponse)
-async def delete_job(job_id: str) -> Dict[str, str]:
+async def delete_job(
+    job_id: str,
+    current_user: User = Depends(get_current_admin_user),
+) -> Dict[str, str]:
     """
-    Delete a completed or failed job from memory.
+    Delete a completed or failed job from memory. Admin only.
     """
     if job_id not in jobs:
         return JSONResponse(
@@ -3371,30 +3389,46 @@ async def get_model_analytics(model_name: str) -> Dict[str, Any]:
 
 # ── OpenEnv Core API ───────────────────────────────────────────────────────
 
+def _check_session_ownership(session, current_user: User) -> None:
+    """
+    IDOR guard: admins may access any session; regular users may only
+    access sessions they own (matched by username).
+    """
+    if current_user.is_admin:
+        return
+    if session.user_id != current_user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access to this session is forbidden",
+        )
+
+
 # Session-based API (Recommended for production)
 @app.post("/session/create", response_class=JSONResponse)
 async def create_session(
-    user_id: Optional[str] = Body(None, embed=True),
-    seed: int = Body(42, embed=True)
+    seed: int = Body(42, embed=True),
+    current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, str]:
     """
     Create a new session with an isolated environment.
-    
+
     Each session has its own environment instance with no shared state.
     Use the returned session_id for subsequent API calls.
+    Requires authentication; the session is owned by the caller.
     """
-    session_id = session_manager.create_session(user_id=user_id, seed=seed)
+    session_id = session_manager.create_session(user_id=current_user.username, seed=seed)
     return {"session_id": session_id}
 
 
 @app.post("/session/{session_id}/reset", response_class=JSONResponse)
 async def session_reset(
     session_id: str,
-    task_id: Optional[str] = Body(None, embed=True)
+    task_id: Optional[str] = Body(None, embed=True),
+    current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """
     Reset the environment for a specific task within a session.
-    
+
     Uses session-based isolation - each session has its own environment.
     """
     session = session_manager.get_session(session_id)
@@ -3403,7 +3437,8 @@ async def session_reset(
             status_code=404,
             content={"detail": f"Session {session_id} not found or expired"}
         )
-    
+    _check_session_ownership(session, current_user)
+
     try:
         obs = session.env.reset(task_id=task_id)
         return obs.model_dump()
@@ -3414,11 +3449,12 @@ async def session_reset(
 @app.post("/session/{session_id}/step", response_class=JSONResponse)
 async def session_step(
     session_id: str,
-    query: str = Body(..., embed=True)
+    query: str = Body(..., embed=True),
+    current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
     """
     Execute a SQL action within a session.
-    
+
     Uses session-based isolation - each session has its own environment.
     """
     session = session_manager.get_session(session_id)
@@ -3427,7 +3463,8 @@ async def session_step(
             status_code=404,
             content={"detail": f"Session {session_id} not found or expired"}
         )
-    
+    _check_session_ownership(session, current_user)
+
     try:
         action = SQLAction(query=query)
         obs, reward, done, info = session.env.step(action)
@@ -3444,10 +3481,13 @@ async def session_step(
 
 
 @app.get("/session/{session_id}/state", response_class=JSONResponse)
-async def session_get_state(session_id: str) -> Dict[str, Any]:
+async def session_get_state(
+    session_id: str,
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
     Get the current environment state within a session.
-    
+
     Uses session-based isolation - each session has its own environment.
     Returns public state (ground truth is NOT exposed).
     """
@@ -3457,18 +3497,31 @@ async def session_get_state(session_id: str) -> Dict[str, Any]:
             status_code=404,
             content={"detail": f"Session {session_id} not found or expired"}
         )
-    
+    _check_session_ownership(session, current_user)
+
     state = session.env.state()
     return state.model_dump()
 
 
 @app.delete("/session/{session_id}", response_class=JSONResponse)
-async def delete_session(session_id: str) -> Dict[str, str]:
+async def delete_session(
+    session_id: str,
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, str]:
     """
     Delete a session and cleanup its environment.
-    
-    Releases resources associated with the session.
+
+    Releases resources associated with the session. Requires ownership
+    (or admin).
     """
+    session = session_manager.get_session(session_id)
+    if not session:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"Session {session_id} not found or expired"}
+        )
+    _check_session_ownership(session, current_user)
+
     deleted = session_manager.delete_session(session_id)
     if not deleted:
         return JSONResponse(
@@ -3480,16 +3533,21 @@ async def delete_session(session_id: str) -> Dict[str, str]:
 
 
 @app.get("/sessions", response_class=JSONResponse)
-async def list_sessions() -> Dict[str, Any]:
+async def list_sessions(
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
-    List all active sessions (for debugging/monitoring).
-    
+    List active sessions (for debugging/monitoring).
+
+    Admins see all sessions; regular users see only their own.
     Returns session metadata without exposing internal state.
     """
     sessions = session_manager.get_all_sessions()
     session_info = []
-    
+
     for sid, session in sessions.items():
+        if not current_user.is_admin and session.user_id != current_user.username:
+            continue
         session_info.append({
             "session_id": sid,
             "user_id": session.user_id,

@@ -6,7 +6,7 @@ Provides JWT token management, password hashing, and user authentication.
 """
 
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import Depends, HTTPException, status
@@ -19,7 +19,22 @@ from database import get_db
 from benchmark.models import User
 
 # Configuration
-SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-change-in-production")
+# Fail closed: a missing or weak SECRET_KEY must never fall back to a
+# publicly known value outside of tests.
+_ENV = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").lower()
+_SECRET_KEY = os.getenv("SECRET_KEY", "")
+if len(_SECRET_KEY) < 32:
+    if _ENV == "test":
+        SECRET_KEY = "test-only-insecure-secret-key-0123456789"
+    else:
+        raise RuntimeError(
+            "SECRET_KEY is missing or shorter than 32 characters. "
+            "Set a strong SECRET_KEY environment variable "
+            "(e.g. `python -c \"import secrets; print(secrets.token_hex(32))\"`)."
+        )
+else:
+    SECRET_KEY = _SECRET_KEY
+
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
@@ -27,7 +42,7 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 30
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # OAuth2 scheme
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -54,9 +69,9 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     """Create a JWT access token."""
     to_encode = data.copy()
     if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+        expire = datetime.now(timezone.utc) + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(minutes=15)
+        expire = datetime.now(timezone.utc) + timedelta(minutes=15)
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
@@ -109,8 +124,15 @@ async def get_current_admin_user(
     return current_user
 
 
-def create_default_admin(db: Session) -> User:
-    """Create default admin user if no users exist."""
+def create_default_admin(db: Session) -> Optional[User]:
+    """
+    Create the default admin user, but ONLY when explicitly enabled via
+    ALLOW_DEFAULT_ADMIN=true. Disabled by default: bootstrapping a known
+    credential (admin/admin) is a security footgun in production.
+    """
+    if os.getenv("ALLOW_DEFAULT_ADMIN", "").lower() != "true":
+        return None
+
     # Check if any users exist
     user_count = db.query(User).count()
     if user_count > 0:
