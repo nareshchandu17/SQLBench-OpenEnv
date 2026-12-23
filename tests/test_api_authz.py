@@ -1,0 +1,160 @@
+"""
+tests/test_api_authz.py
+
+API authorization tests: unauthenticated access must 401, cross-user
+session access must 403 (IDOR), admins see all sessions, and CORS must
+reject disallowed origins.
+
+Env vars are set BEFORE importing the app so the fail-closed SECRET_KEY
+check and the test database are configured deterministically.
+"""
+import os
+import sys
+
+os.environ.setdefault("ENV", "test")
+os.environ.setdefault("SECRET_KEY", "test-secret-key-" + "a" * 48)
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server.app import app
+from database import SessionLocal, init_db
+from benchmark.models import User
+from auth import get_password_hash
+
+
+@pytest.fixture(scope="module")
+def client():
+    init_db()
+    db = SessionLocal()
+    try:
+        for username in ("alice", "bob", "admin1"):
+            if not db.query(User).filter(User.username == username).first():
+                db.add(User(
+                    username=username,
+                    email=f"{username}@test.local",
+                    hashed_password=get_password_hash("password123"),
+                    is_admin=(username == "admin1"),
+                    is_active=True,
+                ))
+        db.commit()
+    finally:
+        db.close()
+
+    with TestClient(app) as c:
+        yield c
+
+
+def _token(client, username="alice", password="password123"):
+    r = client.post(
+        "/auth/login",
+        data={"username": username, "password": password},
+    )
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+# ── Unauthenticated access → 401 ──────────────────────────────────────────────
+
+def test_sessions_requires_auth(client):
+    assert client.get("/sessions").status_code == 401
+
+
+def test_session_create_requires_auth(client):
+    assert client.post("/session/create", json={}).status_code == 401
+
+
+def test_session_step_requires_auth(client):
+    r = client.post("/session/fake/step", json={"query": "SELECT 1"})
+    assert r.status_code == 401
+
+
+def test_session_state_requires_auth(client):
+    assert client.get("/session/fake/state").status_code == 401
+
+
+def test_session_reset_requires_auth(client):
+    assert client.post("/session/fake/reset", json={}).status_code == 401
+
+
+def test_session_delete_requires_auth(client):
+    assert client.delete("/session/fake").status_code == 401
+
+
+def test_delete_job_requires_admin_auth(client):
+    assert client.delete("/jobs/fake-id").status_code == 401
+
+
+# ── Ownership / IDOR → 403 ────────────────────────────────────────────────────
+
+def test_cross_user_session_access_forbidden(client):
+    alice = _token(client, "alice")
+    bob = _token(client, "bob")
+
+    r = client.post("/session/create", json={}, headers=alice)
+    assert r.status_code == 200
+    sid = r.json()["session_id"]
+
+    # Bob cannot read, step, reset, or delete Alice's session
+    assert client.get(f"/session/{sid}/state", headers=bob).status_code == 403
+    assert client.post(f"/session/{sid}/step", json={"query": "SELECT 1"}, headers=bob).status_code == 403
+    assert client.post(f"/session/{sid}/reset", json={}, headers=bob).status_code == 403
+    assert client.delete(f"/session/{sid}", headers=bob).status_code == 403
+
+    # Alice can use her own session
+    r = client.post(f"/session/{sid}/reset", json={"task_id": "fix_syntax_simple"}, headers=alice)
+    assert r.status_code == 200
+    r = client.get(f"/session/{sid}/state", headers=alice)
+    assert r.status_code == 200
+
+    # Admin can see it too
+    admin = _token(client, "admin1")
+    assert client.get(f"/session/{sid}/state", headers=admin).status_code == 200
+
+    client.delete(f"/session/{sid}", headers=alice)
+
+
+def test_sessions_list_scoped_to_owner(client):
+    alice = _token(client, "alice")
+    bob = _token(client, "bob")
+
+    r1 = client.post("/session/create", json={}, headers=alice).json()["session_id"]
+    r2 = client.post("/session/create", json={}, headers=bob).json()["session_id"]
+
+    alice_sessions = client.get("/sessions", headers=alice).json()["sessions"]
+    alice_ids = {s["session_id"] for s in alice_sessions}
+    assert r1 in alice_ids
+    assert r2 not in alice_ids
+
+    admin_sessions = client.get("/sessions", headers=_token(client, "admin1")).json()["sessions"]
+    admin_ids = {s["session_id"] for s in admin_sessions}
+    assert r1 in admin_ids and r2 in admin_ids
+
+    client.delete(f"/session/{r1}", headers=alice)
+    client.delete(f"/session/{r2}", headers=bob)
+
+
+def test_delete_job_admin_only(client):
+    alice = _token(client, "alice")
+    admin = _token(client, "admin1")
+    # Non-admin authenticated user is forbidden (403), not merely unauthenticated
+    assert client.delete("/jobs/fake-id", headers=alice).status_code == 403
+    # Admin reaches the handler (404 for unknown job, not 401/403)
+    assert client.delete("/jobs/fake-id", headers=admin).status_code == 404
+
+
+# ── CORS ──────────────────────────────────────────────────────────────────────
+
+def test_cors_rejects_disallowed_origin(client):
+    r = client.get("/health", headers={"Origin": "https://evil.example.com"})
+    assert r.status_code == 200
+    assert r.headers.get("access-control-allow-origin") != "https://evil.example.com"
+
+
+def test_cors_allows_dev_origin(client):
+    r = client.get("/health", headers={"Origin": "http://localhost:3000"})
+    assert r.status_code == 200
+    assert r.headers.get("access-control-allow-origin") == "http://localhost:3000"
