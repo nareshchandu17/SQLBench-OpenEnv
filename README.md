@@ -56,6 +56,21 @@ Live demo: https://huggingface.co/spaces/nareshchandu18/my-openenv
 
 ---
 
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.png">
+  <img alt="SQLBench-OpenEnv System Architecture" src="assets/architecture-light.png">
+</picture>
+
+- **Clients:** LLM agents call the FastAPI server over REST (via OpenRouter); users view the public read-only leaderboard or sign in from the dashboard over HTTP.
+- **API & Validation:** FastAPI handles authentication, session ownership, and job lifecycle while Pydantic validates typed `SQLObservation` / `SQLAction` payloads.
+- **Isolated Execution:** Each `SQLQueryEnv` session runs against its own in-memory SQLite sandbox (read-only `SELECT` / `WITH` queries enforced).
+- **Deterministic Grading & Reward:** Result sets are graded with a multiset row F1 + column schema check, feeding a high-water-mark delta reward back into the episode loop.
+
+---
+
 ## What this is
 
 SQLBench-OpenEnv simulates a task developers face daily: a broken SQL query, a schema,
@@ -404,6 +419,30 @@ sql-query-env/
 - No GPU required
 - No external database — SQLite runs in-process
 - API calls only in `run_benchmark.py` (via OpenRouter)
+
+---
+
+## Honest limitations
+
+- **Small task suite:** The benchmark currently includes 6 curated SQL repair tasks (2 easy, 2 medium, 2 hard). That is enough to validate the grading/RL loop and compare models cleanly, but not large enough to be a statistically exhaustive leaderboard on its own.
+- **Free-tier provider volatility:** Default `:free` OpenRouter models share global rate limits (`429`) and can be deprecated (`404`) by upstream providers outside this repository's control.
+- **Single-node runtime state:** Live Python `SQLQueryEnv` sessions and in-memory SQLite sandboxes live in a single server process. Session metadata is persisted to the database, but restarting the server marks active sessions and running jobs as interrupted rather than resuming them.
+- **SQLite dialect only:** Benchmark execution sandboxes use SQLite. Dialect-specific features from PostgreSQL, MySQL, or BigQuery are not evaluated.
+- **Single-page dashboard UI:** The web UI is intentionally a single page with a sign-in modal. Session management, job history, user management, and password changes are exposed as authenticated JSON API routes rather than separate UI pages.
+- **No concurrent benchmark queue:** `POST /run-benchmark` is admin-only to protect API quotas, and there is no distributed worker queue (e.g., Celery/Redis) for high-volume multi-user benchmark execution.
+- **Local PostgreSQL test coverage:** The 3 PostgreSQL integration tests are skipped in local SQLite-only runs and require a running PostgreSQL instance (e.g., via `docker-compose.postgres.yml` or CI).
+
+---
+
+## Future improvements
+
+- **Single-flight / queued benchmark runs:** Limit concurrent live runs per provider key and queue overflow requests to avoid overlapping `429` rate-limit errors.
+- **Bring Your Own Key (BYOK):** Let authenticated users supply their own API key for isolated live runs (in-memory only, never persisted or logged).
+- **Larger, multi-dialect task suite:** Expand from 6 tasks to 30–50+ repair scenarios across more fault classes (CTEs, window functions, NULL semantics, correlated subqueries) and optional PostgreSQL/DuckDB execution backends.
+- **Dedicated UI views:** Add tabbed views for interactive RL session stepping, persisted job history/logs, and admin user management on top of the existing API routes.
+- **Provider fallback & quota telemetry:** Automatically fall back across configured models on sustained `429`/`5xx` errors and surface clear per-task rate-limit badges in the dashboard.
+- **Multi-trial variance reporting:** Run `runs_per_task >= 3` by default to tighten 95% confidence intervals once higher-quota provider keys are configured.
+- **Automated PostgreSQL production deployment:** Wire a managed PostgreSQL instance for durable production persistence instead of container-local SQLite.
 
 ---
 
