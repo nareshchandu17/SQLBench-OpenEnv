@@ -203,16 +203,29 @@ class BenchmarkRunner:
         print(f"[DEBUG] credential_configured=true (length: {len(self.default_api_key)})")
         # Don't create shared env — each thread will create its own
         # to avoid SQLite threading issues
-        self.max_steps = self.config["settings"]["max_steps_per_episode"]
-        self.seed = self.config["settings"]["seed"]
+        settings = self.config["settings"]
+        self.max_steps = int(settings["max_steps_per_episode"])
+        self.seed = int(settings["seed"])
+        self.runs_per_task = max(1, int(settings.get("runs_per_task", 1)))
+        self.timeout_seconds = max(1, int(settings.get("timeout_seconds", 300)))
+        self._deadline = None
 
-        # Flatten task list from config
+        # Flatten task list and resolve each task's own step budget.
+        from sql_query_env.tasks import TASK_INDEX
         self.benchmark_tasks: List[Dict] = []
         for difficulty, task_ids in self.config["benchmark_tasks"].items():
             for task_id in task_ids:
-                self.benchmark_tasks.append(
-                    {"id": task_id, "difficulty": difficulty}
-                )
+                task = TASK_INDEX.get(task_id)
+                if task is None:
+                    raise ValueError(f"Unknown benchmark task configured: {task_id}")
+                self.benchmark_tasks.append({
+                    "id": task_id,
+                    "difficulty": difficulty,
+                    "max_steps": min(
+                        int(task.get("max_steps", self.max_steps)),
+                        self.max_steps,
+                    ),
+                })
 
     def _make_client_config(self, model_cfg: Dict) -> Dict:
         """Create HTTP client config using global gateway pattern."""
@@ -267,7 +280,12 @@ class BenchmarkRunner:
         total_timeout_errors = 0
         total_auth_errors = 0
         total_provider_errors = 0
-        for step in range(self.max_steps):
+        task_cfg = next(t for t in self.benchmark_tasks if t["id"] == task_id)
+        episode_deadline = min(self._deadline or float("inf"), t0 + self.timeout_seconds)
+        for step in range(task_cfg["max_steps"]):
+            if time.monotonic() >= episode_deadline:
+                api_errors.append("Episode deadline exceeded")
+                break
             # 1. Apply global throttling
             throttle()
             
@@ -326,26 +344,19 @@ class BenchmarkRunner:
                           f"{metrics.timeout_errors} timeout, "
                           f"{metrics.provider_unavailable_errors} unavailable")
                 
-            except RateLimitError as e:
-                # Rate limit exhaustion - mark as rate limited but continue
-                api_errors.append(f"Step {step+1}: Rate limited after max retries")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                print(f"[RATE_LIMITED] {model_cfg['name']} - Step {step+1} exhausted rate limits")
-            except AuthenticationError as e:
-                api_errors.append(f"Step {step+1}: Authentication failed - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                break
-            except BillingError as e:
-                api_errors.append(f"Step {step+1}: Billing error - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                break
-            except (TimeoutError, ProviderUnavailableError) as e:
-                api_errors.append(f"Step {step+1}: Provider error after retries - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                break
-            except (InvalidResponseError, ProviderError) as e:
-                api_errors.append(f"Step {step+1}: API error - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
+            except (RateLimitError, AuthenticationError, BillingError,
+                    TimeoutError, ProviderUnavailableError, InvalidResponseError,
+                    ProviderError) as e:
+                # Provider failures are infrastructure failures, never SQL answers.
+                metrics = getattr(e, "retry_metrics", None)
+                if metrics is not None:
+                    total_rate_limit_errors += metrics.rate_limit_errors
+                    total_timeout_errors += metrics.timeout_errors
+                    total_auth_errors += metrics.authentication_errors
+                    total_provider_errors += (
+                        metrics.provider_unavailable_errors + metrics.network_errors
+                    )
+                api_errors.append(f"Step {step+1}: {type(e).__name__}: {str(e)}")
                 break
 
             sql = extract_sql(raw)
@@ -414,9 +425,10 @@ class BenchmarkRunner:
         models = self.config["models"]
         results: List[ModelResult] = []
 
-        total_episodes = len(models) * len(self.benchmark_tasks)
+        total_episodes = len(models) * len(self.benchmark_tasks) * self.runs_per_task
         episode_num = 0
         wall_start = time.time()
+        self._deadline = time.monotonic() + self.timeout_seconds
 
         print(f"\n{'='*64}")
         print(f"  SQLBench-OpenEnv  |  {len(models)} models × {len(self.benchmark_tasks)} tasks")
@@ -505,40 +517,30 @@ class BenchmarkRunner:
                 for task_info in self.benchmark_tasks:
                     task_id = task_info["id"]
                     difficulty = task_info["difficulty"]
-                    episode_num += 1
-
-                    print(
-                        f"  [{episode_num:02d}/{total_episodes}] "
-                        f"{task_id:<32} [{difficulty}] ...",
-                        end="",
-                        flush=True,
-                    )
-
-                    try:
-                        tr = self._run_episode(client_config, model_cfg, task_id, difficulty)
-                        model_result.task_results.append(tr)
-                        model_result.error_counts.add(tr.error_category)
-
-                        status = "SOLVED" if tr.solved else f"{tr.episode_score:.2f}"
-                        print(f" {status} ({tr.duration_seconds:.1f}s)")
-
-                        for err in tr.api_errors:
-                            print(f"      ⚠ API error: {err}")
-
-                    except Exception as e:
-                        print(f" ERROR: {e}")
-                        model_result.task_results.append(TaskResult(
-                            task_id=task_id,
-                            difficulty=difficulty,
-                            episode_score=0.0,
-                            steps_taken=0,
-                            solved=False,
-                            error_category="syntax_error",
-                            total_reward=0.0,
-                            duration_seconds=0.0,
-                        ))
-                        results.append(model_result)
-                        return results
+                    for trial_index in range(self.runs_per_task):
+                        if time.monotonic() >= self._deadline:
+                            raise TimeoutError("Benchmark wall-clock deadline exceeded")
+                        episode_num += 1
+                        print(
+                            f"  [{episode_num:02d}/{total_episodes}] "
+                            f"{task_id:<32} [{difficulty}] trial {trial_index + 1} ...",
+                            end="",
+                            flush=True,
+                        )
+                        try:
+                            tr = self._run_episode(client_config, model_cfg, task_id, difficulty)
+                            if trial_index:
+                                tr.task_id = f"{task_id}#trial-{trial_index + 1}"
+                            model_result.task_results.append(tr)
+                            model_result.error_counts.add(tr.error_category)
+                            status = "SOLVED" if tr.solved else f"{tr.episode_score:.2f}"
+                            print(f" {status} ({tr.duration_seconds:.1f}s)")
+                            for err in tr.api_errors:
+                                print(f"      ⚠ API error: {err}")
+                        except Exception as e:
+                            raise RuntimeError(
+                                f"Benchmark episode failed for {model_cfg['name']}/{task_id}: {e}"
+                            ) from e
 
             results.append(model_result)
 
