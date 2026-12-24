@@ -88,6 +88,28 @@ def main():
     print(f"\nRunning benchmark (run_id={run_id})...\n")
     try:
         results = runner.run()
+        provider_failures = [
+            f"{model.model_name}/{task.task_id}: {'; '.join(task.api_errors)}"
+            for model in results
+            for task in model.task_results
+            if task.api_errors
+        ]
+        if provider_failures:
+            raise RuntimeError(
+                f"Benchmark has {len(provider_failures)} provider-failed task(s); "
+                "refusing to mark incomplete results as completed."
+            )
+        expected_episodes = (
+            len(runner.config["models"])
+            * len(runner.benchmark_tasks)
+            * runner.runs_per_task
+        )
+        actual_episodes = sum(len(model.task_results) for model in results)
+        if actual_episodes != expected_episodes:
+            raise RuntimeError(
+                f"Incomplete benchmark: expected {expected_episodes} episodes, "
+                f"persisted {actual_episodes}."
+            )
         bp.save_model_performances_for_run(
             run_id=run_id,
             total_tasks_per_model=len(runner.benchmark_tasks),
