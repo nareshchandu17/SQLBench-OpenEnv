@@ -100,25 +100,29 @@ print(f"Reward: {reward.value:.3f}  Breakdown: {reward.breakdown}")
 
 ## HTTP API
 
+Interactive dashboard: https://huggingface.co/spaces/nareshchandu18/my-openenv
+
 ```bash
 # Health check
-curl https://nareshchandu17-sql-query-env.hf.space/health
+curl https://nareshchandu18-my-openenv.hf.space/health
 
-# Start episode
-curl -X POST https://nareshchandu17-sql-query-env.hf.space/reset \
+# Public leaderboard
+curl https://nareshchandu18-my-openenv.hf.space/api/leaderboard
+
+# Public task catalog (ground truth redacted)
+curl https://nareshchandu18-my-openenv.hf.space/api/tasks
+
+# Protected: create an isolated RL session (requires Bearer token or cookie)
+curl -X POST https://nareshchandu18-my-openenv.hf.space/session/create \
+  -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"task_id": "fix_syntax_simple"}'
+  -d '{}'
 
-# Submit a query
-curl -X POST https://nareshchandu17-sql-query-env.hf.space/step \
-  -H "Content-Type: application/json" \
-  -d '{"query": "SELECT name, department, salary FROM employees WHERE department = '\''Engineering'\''"}'
+# Leaderboard (legacy JSON)
+curl https://nareshchandu18-my-openenv.hf.space/leaderboard
 
-# Leaderboard
-curl https://nareshchandu17-sql-query-env.hf.space/leaderboard
-
-# All tasks
-curl https://nareshchandu17-sql-query-env.hf.space/tasks
+# All tasks (legacy JSON)
+curl https://nareshchandu18-my-openenv.hf.space/tasks
 ```
 
 ---

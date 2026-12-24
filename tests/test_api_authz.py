@@ -207,3 +207,38 @@ def test_legacy_state_before_reset_returns_400(client, monkeypatch):
     admin = _token(client, "admin1")
     r = client.get("/state", headers=admin)
     assert r.status_code == 400
+
+
+# ── Public Read-Only Dashboard & Catalog ──────────────────────────────────────
+
+def test_public_dashboard_loads_without_blocking_login_wall(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    html = r.text
+    assert 'class="login-modal"' in html
+    assert 'class="login-modal active"' not in html
+    assert "Read-Only Preview" in html
+    assert "Sign In" in html
+    assert "fix_syntax_simple" in html
+    assert "ecommerce_supply_chain" in html
+    assert "ground_truth_query" not in html
+    assert "expected_result" not in html
+
+
+def test_public_leaderboard_and_tasks_no_auth_and_no_ground_truth(client):
+    lb = client.get("/api/leaderboard")
+    assert lb.status_code == 200
+    lb_data = lb.json()
+    assert len(lb_data["rankings"]) > 0
+
+    tasks_resp = client.get("/api/tasks")
+    assert tasks_resp.status_code == 200
+    tasks = tasks_resp.json()["tasks"]
+    assert len(tasks) == 6
+    for t in tasks:
+        assert "task_id" in t
+        assert "difficulty" in t
+        assert "broken_query" in t
+        assert "schema" in t
+        assert "ground_truth_query" not in t
+        assert "expected_result" not in t

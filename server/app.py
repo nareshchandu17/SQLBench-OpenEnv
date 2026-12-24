@@ -449,13 +449,59 @@ def generate_difficulty_visualization(easy: float, medium: float, hard: float) -
     '''
 
 
+def _public_task_catalog() -> List[Dict[str, Any]]:
+    """
+    Return public benchmark task definitions strictly excluding
+    `ground_truth_query` and `expected_result`.
+    """
+    return [
+        {
+            "task_id": t["id"],
+            "difficulty": t["difficulty"],
+            "description": t["expected_description"],
+            "broken_query": t["broken_query"].strip(),
+            "schema": t["schema_ddl"].strip(),
+            "max_steps": t["max_steps"],
+        }
+        for t in TASKS
+    ]
+
+
+def _render_task_cards_html() -> str:
+    """Render read-only HTML cards for the 6 public SQL benchmark tasks."""
+    cards = []
+    for task in _public_task_catalog():
+        diff = escape_html(task["difficulty"])
+        tid = escape_html(task["task_id"])
+        desc = escape_html(task["description"])
+        broken = escape_html(task["broken_query"])
+        schema_lines = [line.strip() for line in task["schema"].splitlines() if line.strip()]
+        schema_summary = escape_html(" ".join(schema_lines)[:220] + ("..." if len(" ".join(schema_lines)) > 220 else ""))
+        cards.append(f"""
+        <div class="task-card">
+            <div class="task-card-header">
+                <code class="task-id">{tid}</code>
+                <span class="difficulty-pill {diff}">{diff}</span>
+            </div>
+            <p class="task-desc">{desc}</p>
+            <div class="task-meta">Max steps: {task['max_steps']}</div>
+            <div class="task-snippet-label">Schema summary</div>
+            <pre class="task-code">{schema_summary}</pre>
+            <div class="task-snippet-label">Broken query</div>
+            <pre class="task-code">{broken}</pre>
+        </div>
+        """)
+    return "\n".join(cards)
+
+
 # ── HTML Template Generation ───────────────────────────────────────────────
 
 def generate_dashboard_html(
     leaderboard: Optional[Dict],
     error_taxonomy: Optional[Dict],
 ) -> str:
-    """Generate interactive dashboard HTML with Chart.js visualization."""
+    """Generate interactive public read-only dashboard HTML with Chart.js visualization."""
+    task_cards_html = _render_task_cards_html()
 
     # Extract data with defaults
     rankings = leaderboard.get("rankings", []) if leaderboard else []
@@ -1878,18 +1924,123 @@ def generate_dashboard_html(
             top: 20px;
             right: 20px;
             z-index: 1000;
-            display: none;
+            display: flex;
             align-items: center;
-            gap: 12px;
-            padding: 6px 12px;
-            background: rgba(18, 18, 26, 0.85);
-            border: 1px solid rgba(255, 255, 255, 0.08);
+            gap: 10px;
+            padding: 8px 14px;
+            background: rgba(18, 18, 26, 0.88);
+            border: 1px solid rgba(255, 255, 255, 0.1);
             border-radius: var(--radius-sm, 8px);
-            backdrop-filter: blur(8px);
+            backdrop-filter: blur(10px);
         }}
 
         #dashboardContainer {{
-            display: none;
+            display: block;
+        }}
+
+        .readonly-badge {{
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.03em;
+            color: #93c5fd;
+            background: rgba(59, 130, 246, 0.14);
+            border: 1px solid rgba(59, 130, 246, 0.35);
+        }}
+
+        .modal-close-btn {{
+            position: absolute;
+            top: 14px;
+            right: 16px;
+            background: transparent;
+            border: none;
+            color: var(--text-secondary);
+            font-size: 22px;
+            line-height: 1;
+            cursor: pointer;
+        }}
+
+        .modal-close-btn:hover {{
+            color: var(--text-primary);
+        }}
+
+        .login-box {{
+            position: relative;
+        }}
+
+        .tasks-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 16px;
+            margin-top: 16px;
+        }}
+
+        .task-card {{
+            background: rgba(15, 23, 42, 0.55);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: var(--radius-sm, 10px);
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }}
+
+        .task-card-header {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }}
+
+        .task-id {{
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 13px;
+            color: #c4b5fd;
+        }}
+
+        .difficulty-pill {{
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+        }}
+
+        .difficulty-pill.easy {{ background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.35); }}
+        .difficulty-pill.medium {{ background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }}
+        .difficulty-pill.hard {{ background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }}
+
+        .task-desc {{
+            font-size: 13px;
+            color: var(--text-secondary);
+            line-height: 1.45;
+            margin: 0;
+        }}
+
+        .task-meta, .task-snippet-label {{
+            font-size: 11px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }}
+
+        .task-code {{
+            background: rgba(9, 9, 15, 0.85);
+            border: 1px solid rgba(255, 255, 255, 0.06);
+            border-radius: 6px;
+            padding: 8px 10px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 11.5px;
+            color: #e4e4e7;
+            white-space: pre-wrap;
+            word-break: break-word;
+            margin: 0;
+            max-height: 120px;
+            overflow-y: auto;
         }}
 
         .login-input {{
@@ -1934,16 +2085,6 @@ def generate_dashboard_html(
             display: none;
         }}
 
-        .user-menu {{
-            position: fixed;
-            top: 20px;
-            right: 20px;
-            z-index: 1000;
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }}
-
         .user-info {{
             color: var(--text-secondary);
             font-size: 14px;
@@ -1982,18 +2123,21 @@ def generate_dashboard_html(
     </style>
 </head>
 <body>
-    <!-- User Menu -->
+    <!-- Top Navigation Bar (Public Read-Only by Default) -->
     <div class="user-menu" id="userMenu">
-        <span class="user-info" id="userInfo"></span>
-        <span class="role-badge" id="userRoleBadge"></span>
-        <button class="logout-btn" id="logoutBtn" onclick="logout()">Logout</button>
+        <span class="readonly-badge" id="readOnlyBadge">Read-Only Preview</span>
+        <span class="user-info" id="userInfo" style="display: none;"></span>
+        <span class="role-badge" id="userRoleBadge" style="display: none;"></span>
+        <button class="login-trigger" id="signInBtn" onclick="openLoginModal()">Sign In</button>
+        <button class="logout-btn" id="logoutBtn" onclick="logout()" style="display: none;">Sign Out</button>
     </div>
 
-    <!-- Login Screen -->
-    <div class="login-modal active" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <!-- On-Demand Sign-In Modal (closed by default) -->
+    <div class="login-modal" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle" onclick="if (event.target === this) closeLoginModal();">
         <div class="login-box">
+            <button type="button" class="modal-close-btn" aria-label="Close sign-in dialog" onclick="closeLoginModal()">&times;</button>
             <h2 id="loginTitle">SQLBench-OpenEnv</h2>
-            <p class="login-subtitle">Sign in to access the benchmark dashboard</p>
+            <p class="login-subtitle">Sign in to run live benchmarks or start interactive RL sessions</p>
             <div class="login-error" id="loginError" role="alert"></div>
             <form id="loginForm" onsubmit="handleLoginSubmit(event)" novalidate>
                 <label class="login-label" for="username">Username</label>
@@ -2027,7 +2171,7 @@ def generate_dashboard_html(
 
             <!-- Premium CTA -->
             <div class="cta-container">
-                <button id="runBenchmarkBtn" class="btn-premium" onclick="runBenchmark()" style="display: none;">
+                <button id="runBenchmarkBtn" class="btn-premium" onclick="runBenchmark()">
                     <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                         <polygon points="5 3 19 12 5 21 5 3"/>
                     </svg>
@@ -2198,6 +2342,20 @@ def generate_dashboard_html(
             </div>
         </div>
 
+        <!-- Public SQL Benchmark Tasks Catalog (ground truth redacted) -->
+        <div class="card" style="margin-top: 24px;" id="tasksCatalogCard">
+            <div class="card-header">
+                <div class="section-title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                    SQL Benchmark Tasks (6)
+                </div>
+                <span style="font-size: 12px; color: var(--text-muted);">Ground-truth queries &amp; expected results are strictly redacted</span>
+            </div>
+            <div class="tasks-grid">
+                {task_cards_html}
+            </div>
+        </div>
+
         <!-- Toast Container -->
         <div class="toast-container" id="toastContainer"></div>
 
@@ -2292,31 +2450,9 @@ def generate_dashboard_html(
             return '';
         }}
 
-        function showLoginScreen(errorMessage = '') {{
-            currentUser = null;
-            if (pollingInterval) {{
-                clearInterval(pollingInterval);
-                pollingInterval = null;
-            }}
-            currentJobId = null;
-
-            const dashboard = document.getElementById('dashboardContainer');
-            const userMenu = document.getElementById('userMenu');
+        function openLoginModal(errorMessage = '') {{
             const loginModal = document.getElementById('loginModal');
             const loginError = document.getElementById('loginError');
-            const runBtn = document.getElementById('runBenchmarkBtn');
-            const progressContainer = document.getElementById('progressContainer');
-            const progressFill = document.getElementById('progressFill');
-            const progressText = document.getElementById('progressText');
-
-            if (dashboard) dashboard.style.display = 'none';
-            if (userMenu) userMenu.style.display = 'none';
-            if (runBtn) runBtn.style.display = 'none';
-            if (progressContainer) progressContainer.style.display = 'none';
-            if (progressFill) progressFill.style.width = '0%';
-            if (progressText) progressText.textContent = '';
-            if (loginModal) loginModal.classList.add('active');
-
             if (loginError) {{
                 if (errorMessage) {{
                     loginError.textContent = errorMessage;
@@ -2326,29 +2462,76 @@ def generate_dashboard_html(
                     loginError.style.display = 'none';
                 }}
             }}
+            if (loginModal) loginModal.classList.add('active');
+        }}
+
+        function closeLoginModal() {{
+            const loginModal = document.getElementById('loginModal');
+            if (loginModal) loginModal.classList.remove('active');
+        }}
+
+        document.addEventListener('keydown', (e) => {{
+            if (e.key === 'Escape') closeLoginModal();
+        }});
+
+        function setReadOnlyMode(noticeMessage = '') {{
+            currentUser = null;
+            if (pollingInterval) {{
+                clearInterval(pollingInterval);
+                pollingInterval = null;
+            }}
+            currentJobId = null;
+
+            const dashboard = document.getElementById('dashboardContainer');
+            const readOnlyBadge = document.getElementById('readOnlyBadge');
+            const signInBtn = document.getElementById('signInBtn');
+            const logoutBtn = document.getElementById('logoutBtn');
+            const userInfo = document.getElementById('userInfo');
+            const roleBadge = document.getElementById('userRoleBadge');
+            const progressContainer = document.getElementById('progressContainer');
+            const progressFill = document.getElementById('progressFill');
+            const progressText = document.getElementById('progressText');
+
+            if (dashboard) dashboard.style.display = 'block';
+            if (readOnlyBadge) readOnlyBadge.style.display = 'inline-flex';
+            if (signInBtn) signInBtn.style.display = 'inline-flex';
+            if (logoutBtn) logoutBtn.style.display = 'none';
+            if (userInfo) {{ userInfo.textContent = ''; userInfo.style.display = 'none'; }}
+            if (roleBadge) {{ roleBadge.textContent = ''; roleBadge.style.display = 'none'; }}
+            if (progressContainer) progressContainer.style.display = 'none';
+            if (progressFill) progressFill.style.width = '0%';
+            if (progressText) progressText.textContent = '';
+
+            if (noticeMessage) {{
+                openLoginModal(noticeMessage);
+            }}
+        }}
+
+        function showLoginScreen(errorMessage = '') {{
+            setReadOnlyMode(errorMessage);
         }}
 
         function showDashboard(user) {{
             currentUser = user;
             const dashboard = document.getElementById('dashboardContainer');
-            const userMenu = document.getElementById('userMenu');
-            const loginModal = document.getElementById('loginModal');
+            const readOnlyBadge = document.getElementById('readOnlyBadge');
+            const signInBtn = document.getElementById('signInBtn');
+            const logoutBtn = document.getElementById('logoutBtn');
             const userInfo = document.getElementById('userInfo');
             const roleBadge = document.getElementById('userRoleBadge');
-            const runBtn = document.getElementById('runBenchmarkBtn');
 
-            if (loginModal) loginModal.classList.remove('active');
+            closeLoginModal();
             if (dashboard) dashboard.style.display = 'block';
-            if (userMenu) userMenu.style.display = 'flex';
-            if (userInfo) userInfo.textContent = user.username || '';
+            if (readOnlyBadge) readOnlyBadge.style.display = 'none';
+            if (signInBtn) signInBtn.style.display = 'none';
+            if (logoutBtn) logoutBtn.style.display = 'inline-flex';
+            if (userInfo) {{ userInfo.textContent = user.username || ''; userInfo.style.display = 'inline'; }}
 
             const role = user.role || (user.is_admin ? 'admin' : 'user');
             if (roleBadge) {{
                 roleBadge.textContent = role;
                 roleBadge.className = 'role-badge ' + (role === 'admin' ? 'admin' : 'user');
-            }}
-            if (runBtn) {{
-                runBtn.style.display = (role === 'admin') ? 'inline-flex' : 'none';
+                roleBadge.style.display = 'inline-block';
             }}
         }}
 
@@ -2454,17 +2637,22 @@ def generate_dashboard_html(
         }}
 
         async function checkAuth() {{
+            // Stay cleanly in public Read-Only Preview mode without calling protected endpoints
+            if (!getCookie('sqlbench_csrf_token')) {{
+                setReadOnlyMode();
+                return;
+            }}
             try {{
                 const response = await fetch('/auth/me', {{ credentials: 'same-origin' }});
                 if (!response.ok) {{
-                    showLoginScreen();
+                    setReadOnlyMode();
                     return;
                 }}
                 const user = await response.json();
                 showDashboard(user);
                 await checkExistingJobs();
             }} catch (error) {{
-                showLoginScreen();
+                setReadOnlyMode();
             }}
         }}
 
@@ -2473,8 +2661,12 @@ def generate_dashboard_html(
         let pollingInterval = null;
         
         async function runBenchmark() {{
-            if (!currentUser || (currentUser.role !== 'admin' && !currentUser.is_admin)) {{
-                showToast('Forbidden', 'Only administrators can start benchmark runs.', 'error');
+            if (!currentUser) {{
+                openLoginModal('Sign in to run live benchmarks or start interactive RL sessions.');
+                return;
+            }}
+            if (currentUser.role !== 'admin' && !currentUser.is_admin) {{
+                showToast('Admin Required', 'Only administrators can launch live benchmark runs.', 'warning');
                 return;
             }}
             const btn = document.getElementById('runBenchmarkBtn');
@@ -3424,6 +3616,16 @@ async def get_persistent_leaderboard() -> Dict[str, Any]:
                 "difficulty_breakdown": difficulty_breakdown.get(model_name, {})
             })
         
+        if not rankings:
+            baseline = get_leaderboard_data()
+            if baseline and baseline.get("rankings"):
+                return {
+                    "rankings": baseline["rankings"],
+                    "total_models": len(baseline["rankings"]),
+                    "generated_at": baseline.get("timestamp") or datetime.now().isoformat(),
+                    "source": "baseline_file",
+                }
+
         return {
             "rankings": rankings,
             "total_models": len(rankings),
@@ -3958,6 +4160,15 @@ async def get_state(
             status_code=400,
             content={"detail": "Environment not initialized; call reset first"},
         )
+
+
+@app.get("/api/tasks", response_class=JSONResponse)
+async def api_public_tasks() -> Dict[str, Any]:
+    """
+    Public read-only task catalog.
+    Returns only safe public fields (never ground_truth_query or expected_result).
+    """
+    return {"tasks": _public_task_catalog()}
 
 
 @app.get("/tasks", response_class=JSONResponse)

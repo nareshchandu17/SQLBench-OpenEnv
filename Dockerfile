@@ -36,6 +36,7 @@ COPY --chown=appuser:appuser auth.py bootstrap_admin.py database.py analytics.py
     logging_config.py performance_monitor.py run_benchmark.py \
     generate_seed_data.py inference.py alembic.ini ./
 COPY --chown=appuser:appuser alembic ./alembic
+COPY --chown=appuser:appuser benchmark_output ./benchmark_output
 
 # Install the local package without re-resolving already-installed deps
 RUN pip install --no-cache-dir --no-build-isolation --no-deps . && \
