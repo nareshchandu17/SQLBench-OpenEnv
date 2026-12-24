@@ -22,8 +22,8 @@ schema, and a description of the correct result — it must diagnose and fix the
 within a step budget.
 
 No LLM-as-judge. Grading is fully deterministic: both the agent's query and the
-ground-truth are executed against an in-memory SQLite database and the result sets are
-compared directly.
+ground-truth are executed against an isolated in-memory SQLite database and the result
+sets are compared directly.
 
 ---
 
@@ -38,36 +38,6 @@ compared directly.
 Reproduce with `python run_benchmark.py`. Full per-task breakdown in
 [`benchmark_output/benchmark_results.json`](benchmark_output/benchmark_results.json).
 Design decisions and grader rationale in [BENCHMARK_CARD.md](BENCHMARK_CARD.md).
-
----
-
-## Dashboard Screenshots
-
-Live demo: https://huggingface.co/spaces/nareshchandu18/my-openenv
-
-### Overview & Leaderboard
-![SQLBench-OpenEnv Dashboard Overview and Leaderboard](assets/dashboard-leaderboard.jpg)
-
-### Model Performance, Difficulty Analysis & Error Distribution
-![SQLBench-OpenEnv Model Performance and Analytics](assets/dashboard-analytics.jpg)
-
-### SQL Benchmark Tasks
-![SQLBench-OpenEnv SQL Benchmark Tasks](assets/dashboard-tasks.jpg)
-
----
-
-## Architecture
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.jpg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.png">
-  <img alt="SQLBench-OpenEnv System Architecture" src="assets/architecture-light.png">
-</picture>
-
-- **Clients:** LLM agents call the FastAPI server over REST (via OpenRouter); users view the public read-only leaderboard or sign in from the dashboard over HTTP.
-- **API & Validation:** FastAPI handles authentication, session ownership, and job lifecycle while Pydantic validates typed `SQLObservation` / `SQLAction` payloads.
-- **Isolated Execution:** Each `SQLQueryEnv` session runs against its own in-memory SQLite sandbox (read-only `SELECT` / `WITH` queries enforced).
-- **Deterministic Grading & Reward:** Result sets are graded with a multiset row F1 + column schema check, feeding a high-water-mark delta reward back into the episode loop.
 
 ---
 
@@ -89,19 +59,138 @@ need it fixed under time pressure. This benchmark measures that task directly.
 
 ---
 
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.png">
+  <img alt="SQLBench-OpenEnv System Architecture" src="assets/architecture-light.png">
+</picture>
+
+- **Clients:** LLM agents call the FastAPI server over REST (via OpenRouter); users view the public read-only leaderboard or sign in from the dashboard over HTTP.
+- **API & Validation:** FastAPI handles authentication, session ownership, and job lifecycle while Pydantic validates typed `SQLObservation` / `SQLAction` payloads.
+- **Isolated Execution:** Each `SQLQueryEnv` session runs against its own in-memory SQLite sandbox (read-only `SELECT` / `WITH` queries enforced).
+- **Deterministic Grading & Reward:** Result sets are graded with a multiset row F1 + column schema check, feeding a high-water-mark delta reward back into the episode loop.
+
+---
+
+## Dashboard
+
+**Live demo:** https://huggingface.co/spaces/nareshchandu18/my-openenv
+
+The dashboard loads immediately in **public read-only mode** showing the latest leaderboard,
+analytics, and task catalog (with ground-truth queries strictly redacted). Sign in via the
+top-right modal to run live benchmarks as an admin or interact with authenticated API sessions.
+
+### Overview & Leaderboard
+![SQLBench-OpenEnv Dashboard Overview and Leaderboard](assets/dashboard-leaderboard.jpg)
+
+### Model Performance, Difficulty Analysis & Error Distribution
+![SQLBench-OpenEnv Model Performance and Analytics](assets/dashboard-analytics.jpg)
+
+### SQL Benchmark Tasks
+![SQLBench-OpenEnv SQL Benchmark Tasks](assets/dashboard-tasks.jpg)
+
+### Run locally
+
+```bash
+export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python bootstrap_admin.py --username admin --email admin@example.com
+python server.py          # http://localhost:7860
+```
+
+---
+
 ## Quick start
 
 ```bash
 git clone https://github.com/nareshchandu17/SQLBench-OpenEnv
 cd SQLBench-OpenEnv
 pip install -r requirements.txt
-cp .env.example .env          # add OPENROUTER_API_KEY
+cp .env.example .env          # add OpenRouter / per-model API keys
 python run_benchmark.py       # writes to benchmark_output/
 ```
 
 ---
 
-## Use the environment directly
+## Running benchmarks
+
+```bash
+python run_benchmark.py
+```
+
+Runs all models configured in `benchmark/models.yaml` against all 6 tasks and writes:
+
+- `benchmark_output/leaderboard.json` — ranked summary
+- `benchmark_output/benchmark_results.json` — per-model, per-task detail
+- `benchmark_output/error_taxonomy.json` — error category breakdown
+- `benchmark_output/metrics.json` — detailed run metrics
+
+Each model in `benchmark/models.yaml` can specify its own `api_key_env` (falling back
+automatically to `OPENROUTER_API_KEY` when unset).
+
+---
+
+## Environment design
+
+### Observation and action spaces
+
+**Observation** (`SQLObservation`):
+
+| Field | Type | Description |
+|---|---|---|
+| `task_id` | str | Current task identifier |
+| `schema_ddl` | str | `CREATE TABLE` statements |
+| `broken_query` | str | The query to fix |
+| `error_message` | str | SQLite error from last attempt, empty if none |
+| `expected_description` | str | Natural language description of the correct result |
+| `step_count` | int | Steps used so far |
+| `max_steps` | int | Step budget |
+| `previous_attempts` | list[str] | All queries submitted this episode |
+| `last_execution_result` | str or null | First 5 rows of last result |
+
+**Action** (`SQLAction`):
+
+| Field | Type | Description |
+|---|---|---|
+| `query` | str | A read-only SQL `SELECT` / `WITH` statement |
+
+Only `SELECT` and `WITH` queries are permitted. Destructive operations (`DELETE`, `DROP`, `INSERT`) return an error and consume a step.
+
+### Tasks
+
+| ID | Difficulty | Max steps | Fault class |
+|---|---|---|---|
+| `fix_syntax_simple` | easy | 5 | Missing comma in SELECT list |
+| `fix_table_name` | easy | 5 | Misspelled table identifier |
+| `fix_join_logic` | medium | 8 | Wrong JOIN predicate column |
+| `fix_aggregate_logic` | medium | 8 | Wrong GROUP BY / HAVING column |
+| `multi_constraint_query` | hard | 10 | Four simultaneous logic errors |
+| `ecommerce_supply_chain` | hard | 12 | Triple-join + aggregation filter |
+
+Full task descriptions, grader design, and design decisions in
+[BENCHMARK_CARD.md](BENCHMARK_CARD.md).
+
+### Reward function
+
+State scoring (`graders.py`) and step reward (`reward.py`) are strictly
+separated. The grader scores each query's result against ground truth in
+$[0, 1]$ using multiset row/column F1 (preserving column schema even on
+0-row results); the reward pays out **only net new progress** past a
+monotonic high-water mark:
+
+```
+R = (H_t - H_{t-1})     # progress delta — telescopes to <= 1.0 per episode
+  - 0.02                # per-step latency penalty
+  - 0.05 / 0.15         # SQL error / security-blocked query
+  + 0.10                # solve bonus (once, on exact correctness)
+  + <= 0.10             # efficiency bonus (solved medium/hard only)
+```
+
+Because progress deltas telescope, repeating or oscillating queries earns
+zero progress — reward hacking is mathematically dominated by solving.
+
+### Use the environment directly
 
 ```python
 from sql_query_env.environment import SQLQueryEnv
@@ -128,9 +217,9 @@ print(f"Reward: {reward.value:.3f}  Breakdown: {reward.breakdown}")
 
 ---
 
-## HTTP API
+## HTTP API & security
 
-Interactive dashboard: https://huggingface.co/spaces/nareshchandu18/my-openenv
+### Public read-only endpoints
 
 ```bash
 # Health check
@@ -148,132 +237,19 @@ curl -X POST https://nareshchandu18-my-openenv.hf.space/session/create \
   -H "Content-Type: application/json" \
   -d '{}'
 
-# Leaderboard (legacy JSON)
+# Legacy JSON aliases
 curl https://nareshchandu18-my-openenv.hf.space/leaderboard
-
-# All tasks (legacy JSON)
 curl https://nareshchandu18-my-openenv.hf.space/tasks
 ```
 
----
-
-## Observation and action spaces
-
-**Observation** (`SQLObservation`):
-
-| Field | Type | Description |
-|---|---|---|
-| `task_id` | str | Current task identifier |
-| `schema_ddl` | str | CREATE TABLE statements |
-| `broken_query` | str | The query to fix |
-| `error_message` | str | SQLite error from last attempt, empty if none |
-| `expected_description` | str | Natural language description of the correct result |
-| `step_count` | int | Steps used so far |
-| `max_steps` | int | Step budget |
-| `previous_attempts` | list[str] | All queries submitted this episode |
-| `last_execution_result` | str or null | First 5 rows of last result |
-
-**Action** (`SQLAction`):
-
-| Field | Type | Description |
-|---|---|---|
-| `query` | str | A SQL SELECT statement |
-
-Only SELECT is permitted. Destructive operations (DELETE, DROP, INSERT) return an error
-and consume a step.
-
----
-
-## Tasks
-
-| ID | Difficulty | Max steps | Fault class |
-|---|---|---|---|
-| `fix_syntax_simple` | easy | 5 | Missing comma in SELECT list |
-| `fix_table_name` | easy | 5 | Misspelled table identifier |
-| `fix_join_logic` | medium | 8 | Wrong JOIN predicate column |
-| `fix_aggregate_logic` | medium | 8 | Wrong GROUP BY / HAVING column |
-| `multi_constraint_query` | hard | 10 | Four simultaneous logic errors |
-| `ecommerce_supply_chain` | hard | 12 | Triple-join + aggregation filter |
-
-Full task descriptions, grader design, and design decisions in
-[BENCHMARK_CARD.md](BENCHMARK_CARD.md).
-
----
-
-## Reward function
-
-State scoring (`graders.py`) and step reward (`reward.py`) are strictly
-separated. The grader scores each query's result against ground truth in
-$[0, 1]$ using multiset row/column F1; the reward pays out **only net new
-progress** past a monotonic high-water mark:
-
-```
-R = (H_t - H_{t-1})     # progress delta — telescopes to <= 1.0 per episode
-  - 0.02                # per-step latency penalty
-  - 0.05 / 0.15         # SQL error / security-blocked query
-  + 0.10                # solve bonus (once, on exact correctness)
-  + <= 0.10             # efficiency bonus (solved medium/hard only)
-```
-
-Because progress deltas telescope, repeating or oscillating queries earns
-zero progress — reward hacking is mathematically dominated by solving.
-
----
-
-## Architecture
-
-```
-Broken SQL Query
-       │
-       ▼
- SQLBench-OpenEnv
-       │
-  ┌────┴────┐
-  │         │
-SQLite    Deterministic Grader
-  │         │
-  └────┬────┘
-       ▼
-  Reward Function
-       │
-       ▼
-  Benchmark Runner
-       │
-       ▼
- Leaderboard + Error Analysis
-```
-
----
-
-## Run benchmark
-
-```bash
-python run_benchmark.py
-```
-
-Runs all models in `benchmark/models.yaml` against all tasks. Produces:
-
-- `benchmark_output/leaderboard.json` — ranked summary
-- `benchmark_output/benchmark_results.json` — per-model, per-task detail
-- `benchmark_output/error_taxonomy.json` — error category breakdown
-
-Configure models in `benchmark/models.yaml`. All models use a single
-`OPENROUTER_API_KEY` (gateway pattern).
-
----
-
-## Authentication & Admin Bootstrap
-
-The dashboard and protected API endpoints require authentication.
+### Authentication & admin bootstrap
 
 - **Browser dashboard:** Uses `HttpOnly` JWT cookies (`sqlbench_access_token`) with double-submit CSRF protection (`sqlbench_csrf_token` cookie + `X-CSRF-Token` header) and `Origin` validation against `ALLOWED_ORIGINS`. Cookies set `Secure=true` automatically when `ENV=production`.
 - **Programmatic API clients:** Pass the JWT returned by `POST /auth/login` as `Authorization: Bearer <token>`.
 - **Fail-closed secret:** `SECRET_KEY` must be at least 32 characters outside `ENV=test`.
 - **No default admin credentials:** `ALLOW_DEFAULT_ADMIN` is disabled by default.
 
-### Create the First Administrator
-
-On a fresh database, run the one-time CLI bootstrap command:
+On a fresh database, create the first administrator with the one-time CLI bootstrap command:
 
 ```bash
 python bootstrap_admin.py --username admin --email admin@example.com
@@ -288,7 +264,7 @@ printf '%s\n' "$ADMIN_PASSWORD" | python bootstrap_admin.py \
   --username admin --email admin@example.com --password-stdin
 ```
 
-### Auth & Job API Endpoints
+### Auth & job API endpoints
 
 | Endpoint | Access | Notes |
 |---|---|---|
@@ -303,7 +279,7 @@ printf '%s\n' "$ADMIN_PASSWORD" | python bootstrap_admin.py \
 | `GET /results/{job_id}` | Owner or admin | Returns job results (`404` if inaccessible) |
 | `DELETE /jobs/{job_id}` | Owner or admin | Deletes non-running job (`404` if inaccessible) |
 
-### Session Isolation & Lifecycle
+### Session isolation & lifecycle
 
 Each session created via `POST /session/create` gets an independent `SQLQueryEnv` instance and its own in-memory SQLite database, identified by a cryptographically secure token (`secrets.token_urlsafe(32)`) and bound to the authenticated caller's `owner_id`.
 
@@ -316,10 +292,16 @@ Each session created via `POST /session/create` gets an independent `SQLQueryEnv
 | `DELETE /session/{id}` | Owner or admin | Transitions `ACTIVE → CLOSING → CLOSED`, drains in-flight ops, closes once |
 | `GET /sessions` | Authenticated | Own active sessions for users; all for admins |
 
-- **Lifecycle & expiration:** Sessions transition through `ACTIVE → CLOSING → CLOSED`. Expiration uses a monotonic clock (`SESSION_TIMEOUT_MINUTES`, default `30`). Both manual deletion and periodic cleanup mark the session `CLOSING`, remove it from the active registry, wait for in-flight operations to finish, and close the environment strictly once.
-- **Process model & restarts:** Sessions live in process memory. This supports a **single application worker process**; restarting the server clears all active sessions. Multi-worker deployments require sticky routing or an external shared session store.
+- **Lifecycle & expiration:** Expiration uses a monotonic clock (`SESSION_TIMEOUT_MINUTES`, default `30`). Both manual deletion and periodic cleanup mark the session `CLOSING`, remove it from the active registry, wait for in-flight operations to finish, and close the environment strictly once.
+- **Process model & restarts:** Live sessions reside in process memory (single application worker process). Restarting the server clears active sessions and marks them interrupted in database metadata.
 
-### Database & Migrations (Alembic)
+### Legacy global endpoints
+
+The shared global environment endpoints (`POST /reset`, `POST /step`, `GET /state`) are **disabled by default in production** (`ENV=production`) and restricted to admins when explicitly enabled with `ENABLE_LEGACY_GLOBAL_ENDPOINTS=true` in development. Use the isolated session-based API above instead.
+
+---
+
+## Database & migrations (Alembic)
 
 - **Production:** Set `DATABASE_URL` to a PostgreSQL URL (`postgresql://...`). Production fails closed if `DATABASE_URL` is missing or points to SQLite.
 - **Development / Testing:** Defaults to file-backed SQLite (`sqlite:///./benchmark.db`) with foreign-key enforcement (`PRAGMA foreign_keys=ON`) and WAL mode. `StaticPool` is used only for in-memory SQLite test databases.
@@ -335,22 +317,6 @@ alembic revision --autogenerate -m "migration_description"
 ```
 
 The initial migration (`0001_initial_schema`) is safe for both fresh databases and existing legacy SQLite installations — it never drops existing tables or deletes rows.
-
-### Legacy Global Endpoints
-
-The shared global environment endpoints (`POST /reset`, `POST /step`, `GET /state`) are **disabled by default in production** (`ENV=production`) and restricted to admins when explicitly enabled with `ENABLE_LEGACY_GLOBAL_ENDPOINTS=true` in development. Use the isolated session-based API (`/session/create`, `/session/{id}/reset`, `/session/{id}/step`, `/session/{id}/state`, `DELETE /session/{id}`) instead.
-
----
-
-## Dashboard
-
-```bash
-export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
-python bootstrap_admin.py --username admin --email admin@example.com
-python server.py          # http://localhost:7860
-```
-
-Shows leaderboard, per-difficulty bar charts, error taxonomy, and admin benchmark execution controls behind login. Requires `benchmark_output/` to be populated first for historical charts.
 
 ---
 
@@ -382,9 +348,14 @@ sql-query-env/
 ├── BENCHMARK_CARD.md         Task definitions, grader design, design decisions
 ├── openenv.yaml              OpenEnv spec metadata
 ├── Dockerfile
+├── docker-compose.postgres.yml
 ├── requirements.txt
+├── alembic.ini
 ├── run_benchmark.py
-├── server.py                 FastAPI dashboard server
+├── bootstrap_admin.py
+├── server.py                 FastAPI dashboard server entrypoint
+├── assets/                   Dashboard screenshots and architecture diagrams
+├── alembic/                  Database migrations
 │
 ├── sql_query_env/
 │   ├── environment.py        SQLQueryEnv — reset / step / state
@@ -392,6 +363,7 @@ sql-query-env/
 │   ├── tasks.py              Task definitions (schema, broken query, ground truth)
 │   ├── graders.py            Deterministic graders
 │   ├── database.py           SQLite manager (setup, execute, teardown)
+│   ├── security.py           Read-only SQL validation
 │   └── reward.py             Step reward function
 │
 ├── benchmark/
@@ -400,25 +372,21 @@ sql-query-env/
 │   ├── leaderboard.py        Leaderboard + error taxonomy generation
 │   └── error_taxonomy.py     Error classification
 │
-├── tests/
-│   ├── test_graders.py       Grader unit tests (no API calls)
-│   ├── test_benchmark.py     Benchmark layer tests (no API calls)
-│   └── test_env.py           Environment integration tests (no API calls)
+├── tests/                    Unit, integration, authz, session & grader tests
 │
 └── benchmark_output/
     ├── leaderboard.json
     ├── benchmark_results.json
-    └── error_taxonomy.json
+    ├── error_taxonomy.json
+    └── metrics.json
 ```
-
----
 
 ## Infrastructure
 
 - CPU-only, ≤ 2 vCPU, ≤ 8 GB RAM
 - No GPU required
-- No external database — SQLite runs in-process
-- API calls only in `run_benchmark.py` (via OpenRouter)
+- Application persistence via PostgreSQL (production) or SQLite (local/dev); isolated in-memory SQLite per benchmark session
+- API calls only in `run_benchmark.py` / admin benchmark runs (via OpenRouter)
 
 ---
 
