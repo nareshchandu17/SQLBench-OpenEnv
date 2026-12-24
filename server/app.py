@@ -576,8 +576,8 @@ def generate_dashboard_html(
                 initials = model_id[:2].upper() if model_id else "M"
             
             # Tasks solved info
-            tasks_solved_count = sum(1 for tr in entry.get('task_results', []) if tr.get('solved', False))
-            total_model_tasks = len(entry.get('task_results', []))
+            tasks_solved_count = int(entry.get('solved_count', entry.get('tasks_solved', 0)) or 0)
+            total_model_tasks = int(entry.get('total_tasks', 0) or 0)
             
             table_rows += f"""
             <tr>
@@ -815,8 +815,8 @@ def generate_dashboard_html(
 
     # Calculate KPI metrics for premium cards
     avg_score = sum(max(0.0, min(1.0, r.get('average_score', r.get('average', 0.0)))) for r in rankings) / len(rankings) if rankings else 0.0
-    tasks_solved = sum(sum(1 for tr in r.get('task_results', []) if tr.get('solved', False)) for r in (leaderboard.get('models', []) if leaderboard else []))
-    total_tasks = len(rankings) * 6 if rankings else 0
+    tasks_solved = sum(int(r.get('solved_count', r.get('tasks_solved', 0)) or 0) for r in rankings)
+    total_tasks = sum(int(r.get('total_tasks', 0) or 0) for r in rankings)
     success_rate = (tasks_solved / total_tasks * 100) if total_tasks > 0 else 0.0
     hard_accuracy = sum(max(0.0, min(1.0, r.get('hard', 0.0))) for r in rankings) / len(rankings) if rankings else 0.0
     
@@ -3072,12 +3072,9 @@ def generate_dashboard_html(
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard() -> str:
-    """
-    Interactive benchmark dashboard.
-    Displays leaderboard, difficulty breakdown, and error taxonomy charts.
-    """
-    leaderboard = get_leaderboard_data()
-    error_taxonomy = get_error_taxonomy_data()
+    """Render the dashboard from PostgreSQL, the canonical source of truth."""
+    leaderboard = await get_persistent_leaderboard()
+    error_taxonomy = get_persistent_error_taxonomy()
     return generate_dashboard_html(leaderboard, error_taxonomy)
 
 
@@ -3560,6 +3557,33 @@ async def get_db_results(limit: int = 100, offset: int = 0) -> Dict[str, Any]:
         db.close()
 
 
+def get_persistent_error_taxonomy() -> Dict[str, Any]:
+    """Aggregate error categories from completed PostgreSQL benchmark runs."""
+    from database import SessionLocal
+    from sqlalchemy import func
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(BenchmarkRun.error_category, func.count(BenchmarkRun.id))
+            .join(BenchmarkSummary, BenchmarkRun.run_id == BenchmarkSummary.run_id)
+            .filter(BenchmarkSummary.status == "completed")
+            .group_by(BenchmarkRun.error_category).all()
+        )
+        counts = {str(category or "unclassified"): int(count) for category, count in rows}
+        total = sum(counts.values())
+        return {
+            "global_error_rates": {
+                category: round(count * 100.0 / total, 2)
+                for category, count in counts.items()
+            } if total else {},
+            "total_attempts": total,
+            "source": "database",
+            "generated_at": datetime.now().isoformat(),
+        }
+    finally:
+        db.close()
+
+
 @app.get("/api/leaderboard", response_class=JSONResponse)
 async def get_persistent_leaderboard() -> Dict[str, Any]:
     """
@@ -3602,30 +3626,26 @@ async def get_persistent_leaderboard() -> Dict[str, Any]:
                 difficulty_breakdown[model] = {}
             difficulty_breakdown[model][difficulty] = float(avg_score)
         
-        # Format leaderboard
+        # Format leaderboard in the shape consumed by the dashboard.
         rankings = []
         for model_name, model_id, avg_score, total_tasks, tasks_solved, avg_duration in leaderboard_data:
+            diff = difficulty_breakdown.get(model_name, {})
             rankings.append({
                 "model_name": model_name,
                 "model_id": model_id,
-                "average_score": float(avg_score),
-                "total_tasks": int(total_tasks),
-                "tasks_solved": int(tasks_solved),
-                "solve_rate": float(tasks_solved) / float(total_tasks) if total_tasks > 0 else 0.0,
-                "avg_duration": float(avg_duration),
-                "difficulty_breakdown": difficulty_breakdown.get(model_name, {})
+                "average_score": float(avg_score or 0.0),
+                "total_tasks": int(total_tasks or 0),
+                "solved_count": int(tasks_solved or 0),
+                "tasks_solved": int(tasks_solved or 0),
+                "solve_rate": float(tasks_solved or 0) / float(total_tasks) if total_tasks > 0 else 0.0,
+                "avg_duration": float(avg_duration or 0.0),
+                "easy": float(diff.get("easy", 0.0) or 0.0),
+                "medium": float(diff.get("medium", 0.0) or 0.0),
+                "hard": float(diff.get("hard", 0.0) or 0.0),
+                "difficulty_breakdown": diff,
             })
-        
-        if not rankings:
-            baseline = get_leaderboard_data()
-            if baseline and baseline.get("rankings"):
-                return {
-                    "rankings": baseline["rankings"],
-                    "total_models": len(baseline["rankings"]),
-                    "generated_at": baseline.get("timestamp") or datetime.now().isoformat(),
-                    "source": "baseline_file",
-                }
-
+        for rank, entry in enumerate(rankings, start=1):
+            entry["rank"] = rank
         return {
             "rankings": rankings,
             "total_models": len(rankings),
