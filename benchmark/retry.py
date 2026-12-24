@@ -252,7 +252,8 @@ def execute_with_retry(
                     metrics.other_errors += 1
                 else:
                     metrics.other_errors += 1
-                raise error  # Re-raise the original error, don't wrap it
+                error.retry_metrics = metrics
+                raise error  # Preserve metrics even when the request cannot recover
                 
         except requests.exceptions.Timeout as e:
             # Request timeout
@@ -313,9 +314,11 @@ def execute_with_retry(
     
     # All retries exhausted
     if last_error:
+        last_error.retry_metrics = metrics
         raise last_error
-    else:
-        raise ProviderError(f"Max retries ({config.max_retries}) exceeded for {caller_name}")
+    error = ProviderError(f"Max retries ({config.max_retries}) exceeded for {caller_name}")
+    error.retry_metrics = metrics
+    raise error
 
 
 def make_api_request(
