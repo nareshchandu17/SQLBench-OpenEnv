@@ -194,6 +194,23 @@ class TestRetryExecution:
         with pytest.raises(RateLimitError):
             execute_with_retry(api_call, config, caller_name="test")
     
+    def test_exhausted_retry_exposes_metrics_on_exception(self):
+        response = Mock()
+        response.status_code = 429
+        response.headers = {}
+        response.text = "Too many requests"
+        config = RetryConfig(max_retries=2, base_delay=0.01, jitter_factor=0)
+        with patch("retry.time.sleep"):
+            with pytest.raises(RateLimitError) as caught:
+                execute_with_retry(lambda: response, config, caller_name="metrics-test")
+        metrics = caught.value.retry_metrics
+        assert metrics.total_attempts == 2
+        assert metrics.rate_limit_errors == 2
+
+    def test_retry_after_is_capped(self):
+        config = RetryConfig(base_delay=1, max_delay=10, jitter_factor=0)
+        assert calculate_backoff(0, config, retry_after=120) == 10
+
     def test_401_does_not_retry(self):
         """Test that 401 authentication error does not retry."""
         mock_response_401 = Mock()
