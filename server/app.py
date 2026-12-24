@@ -3644,6 +3644,19 @@ async def get_persistent_leaderboard() -> Dict[str, Any]:
                 "hard": float(diff.get("hard", 0.0) or 0.0),
                 "difficulty_breakdown": diff,
             })
+        if not rankings:
+            # Keep the bundled report as an empty-database preview only.
+            baseline = get_leaderboard_data()
+            rankings = baseline.get("rankings", []) if baseline else []
+            for rank, entry in enumerate(rankings, start=1):
+                entry["rank"] = rank
+            return {
+                "rankings": rankings,
+                "total_models": len(rankings),
+                "generated_at": baseline.get("timestamp") if baseline else datetime.now().isoformat(),
+                "source": "baseline_file",
+            }
+
         for rank, entry in enumerate(rankings, start=1):
             entry["rank"] = rank
         return {
