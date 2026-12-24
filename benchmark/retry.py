@@ -119,7 +119,8 @@ def calculate_backoff(
     """
     # Use Retry-After header if present and configured to respect it
     if retry_after is not None and config.respect_retry_after:
-        return max(config.base_delay, float(retry_after))
+        # Honour provider Retry-After without allowing an unbounded sleep.
+        return min(config.max_delay, max(config.base_delay, float(retry_after)))
     
     # Exponential backoff: base_delay * (exponential_base ^ attempt)
     exponential_delay = config.base_delay * (config.exponential_base ** attempt)
