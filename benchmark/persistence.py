@@ -747,6 +747,101 @@ def record_session_closed(
         db.close()
 
 
+def record_session_episode_state(
+    session_id: str,
+    *,
+    task_id: Optional[str] = None,
+    step_count: int = 0,
+    done: bool = False,
+    cumulative_reward: float = 0.0,
+    last_episode_score: float = 0.0,
+    session_factory: Optional[Callable[[], Session]] = None,
+) -> None:
+    """Persist serializable episode progress on SessionRecord (no runtime objects)."""
+    factory = _get_session_factory(session_factory)
+    db = factory()
+    try:
+        record = db.query(SessionRecord).filter(SessionRecord.session_id == session_id).first()
+        if record is None:
+            return
+        record.last_activity_at = _utcnow()
+        record.current_task_id = task_id
+        record.step_count = int(step_count)
+        record.done = bool(done)
+        record.cumulative_reward = float(cumulative_reward)
+        record.last_episode_score = float(last_episode_score)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.warning("Failed to persist episode state for session %s", session_id)
+    finally:
+        db.close()
+
+
+def get_error_taxonomy_from_db(
+    session_factory: Optional[Callable[[], Session]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Aggregate global error rates from completed BenchmarkRun rows in the DB."""
+    factory = _get_session_factory(session_factory)
+    db = factory()
+    try:
+        rows = (
+            db.query(BenchmarkRun.error_category)
+            .join(BenchmarkSummary, BenchmarkRun.run_id == BenchmarkSummary.run_id)
+            .filter(BenchmarkSummary.status == "completed")
+            .all()
+        )
+        if not rows:
+            return None
+        total = len(rows)
+        counts: Dict[str, int] = defaultdict(int)
+        for (cat,) in rows:
+            if cat:
+                counts[cat] += 1
+        rates = {k: round((v / total) * 100.0, 2) for k, v in counts.items()}
+        return {"global_error_rates": rates, "total_tasks": total, "source": "database"}
+    except Exception:
+        return None
+    finally:
+        db.close()
+
+
+def get_leaderboard_from_db(
+    session_factory: Optional[Callable[[], Session]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read leaderboard projection rows directly from the `leaderboard_view` DB table."""
+    factory = _get_session_factory(session_factory)
+    db = factory()
+    try:
+        rows = db.query(LeaderboardView).order_by(desc(LeaderboardView.average_score)).all()
+        if not rows:
+            return None
+        rankings = [
+            {
+                "rank": idx,
+                "model_id": r.model_id,
+                "model_name": r.model_name,
+                "easy": r.easy_avg if r.easy_avg is not None else 0.0,
+                "medium": r.medium_avg if r.medium_avg is not None else 0.0,
+                "hard": r.hard_avg if r.hard_avg is not None else 0.0,
+                "average_score": r.average_score,
+                "solved_count": r.tasks_solved,
+                "total_tasks": r.total_tasks,
+            }
+            for idx, r in enumerate(rows, 1)
+        ]
+        latest = max((r.last_updated for r in rows if r.last_updated), default=None)
+        return {
+            "rankings": rankings,
+            "timestamp": latest.isoformat() if latest else None,
+            "source": "database",
+        }
+    except Exception:
+        return None
+    finally:
+        db.close()
+
+
 def recover_interrupted_sessions(
     session_factory: Optional[Callable[[], Session]] = None,
 ) -> int:

@@ -25,7 +25,7 @@ import bootstrap_admin
 from benchmark.models import User
 from database import SessionLocal, init_db
 from server import app as server_app_module
-from server.app import app, jobs
+from server.app import app
 
 
 @pytest.fixture(autouse=True)
@@ -33,12 +33,10 @@ def _reset_ephemeral_state(client):
     client.cookies.clear()
     auth.token_revocation_store.clear()
     auth.login_rate_limiter.clear()
-    jobs.clear()
     yield
     client.cookies.clear()
     auth.token_revocation_store.clear()
     auth.login_rate_limiter.clear()
-    jobs.clear()
 
 
 @pytest.fixture(scope="module")

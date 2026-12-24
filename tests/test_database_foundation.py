@@ -284,6 +284,8 @@ def test_alembic_upgrade_fresh_sqlite_db(tmp_path):
             "leaderboard_view",
             "benchmark_jobs",
             "session_records",
+            "revoked_tokens",
+            "login_attempts",
         }.issubset(tables)
     finally:
         eng.dispose()

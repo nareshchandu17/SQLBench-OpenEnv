@@ -32,7 +32,8 @@ from jose import JWTError, jwt
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
-from benchmark.models import User
+from benchmark.models import LoginAttempt, RevokedToken, User
+import database
 from database import get_db
 
 # ── Configuration ────────────────────────────────────────────────────────────
@@ -125,53 +126,76 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
 
 
-# ── Token Revocation Store ───────────────────────────────────────────────────
+# ── Token Revocation Store (Database-Backed) ─────────────────────────────────
 class TokenRevocationStore:
     """
-    Thread-safe in-memory JWT revocation store keyed by `jti`.
-    Stores `jti -> expiration unix timestamp` and prunes expired entries.
-    For multi-worker production deployments, replace with a shared store (e.g. Redis).
+    Database-backed JWT revocation store keyed by `jti` (`revoked_tokens` table).
+    Survives process restarts and works across multiple application workers.
+    Automatically prunes expired rows on write/read.
     """
-
-    def __init__(self) -> None:
-        self._revoked: Dict[str, float] = {}
-        self._lock = threading.Lock()
-
-    def _prune_locked(self, now: float) -> None:
-        expired = [jti for jti, exp in self._revoked.items() if exp <= now]
-        for jti in expired:
-            del self._revoked[jti]
 
     def revoke(self, jti: str, exp_timestamp: Optional[float] = None) -> None:
         if not jti:
             return
         now = time.time()
-        expiry = exp_timestamp if exp_timestamp and exp_timestamp > now else now + ACCESS_TOKEN_EXPIRE_MINUTES * 60
-        with self._lock:
-            self._prune_locked(now)
-            self._revoked[jti] = expiry
+        expiry = (
+            exp_timestamp
+            if exp_timestamp and exp_timestamp > now
+            else now + ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        )
+        db = database.SessionLocal()
+        try:
+            db.query(RevokedToken).filter(RevokedToken.expires_at <= now).delete(synchronize_session=False)
+            existing = db.query(RevokedToken).filter(RevokedToken.jti == jti).first()
+            if existing is None:
+                db.add(RevokedToken(jti=jti, expires_at=expiry))
+            else:
+                existing.expires_at = max(existing.expires_at, expiry)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def is_revoked(self, jti: Optional[str]) -> bool:
         if not jti:
             return False
         now = time.time()
-        with self._lock:
-            self._prune_locked(now)
-            return jti in self._revoked
+        db = database.SessionLocal()
+        try:
+            db.query(RevokedToken).filter(RevokedToken.expires_at <= now).delete(synchronize_session=False)
+            found = db.query(RevokedToken.jti).filter(RevokedToken.jti == jti).first() is not None
+            db.commit()
+            return found
+        except Exception:
+            db.rollback()
+            # Fail closed on DB errors? Preserve availability only when not revoked;
+            # raise so unexpected DB failures are surfaced loudly.
+            raise
+        finally:
+            db.close()
 
     def clear(self) -> None:
-        with self._lock:
-            self._revoked.clear()
+        db = database.SessionLocal()
+        try:
+            db.query(RevokedToken).delete(synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
 
 token_revocation_store = TokenRevocationStore()
 
 
-# ── Login Rate Limiter ───────────────────────────────────────────────────────
+# ── Login Rate Limiter (Database-Backed) ─────────────────────────────────────
 class LoginRateLimiter:
     """
-    Thread-safe sliding-window rate limiter for login attempts.
-    Limits failed attempts per client IP and per (IP, username) pair.
+    Database-backed sliding-window rate limiter for login attempts
+    (`login_attempts` table). Survives restarts and works across workers.
     """
 
     def __init__(
@@ -181,18 +205,6 @@ class LoginRateLimiter:
     ) -> None:
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
-        self._attempts: Dict[str, Deque[float]] = defaultdict(deque)
-        self._lock = threading.Lock()
-
-    def _prune_locked(self, key: str, now: float) -> None:
-        cutoff = now - self.window_seconds
-        q = self._attempts.get(key)
-        if not q:
-            return
-        while q and q[0] <= cutoff:
-            q.popleft()
-        if not q:
-            self._attempts.pop(key, None)
 
     def check(self, client_ip: str, username: str = "") -> Tuple[bool, int]:
         """
@@ -200,37 +212,75 @@ class LoginRateLimiter:
         Does not record an attempt; call `record_failure` when auth fails.
         """
         now = time.time()
+        cutoff = now - self.window_seconds
         keys = [f"ip:{client_ip}"]
         if username:
             keys.append(f"ip_user:{client_ip}:{username.lower()}")
-        with self._lock:
+
+        db = database.SessionLocal()
+        try:
+            db.query(LoginAttempt).filter(LoginAttempt.attempted_at <= cutoff).delete(synchronize_session=False)
             for key in keys:
-                self._prune_locked(key, now)
-                q = self._attempts.get(key)
-                if q and len(q) >= self.max_attempts:
-                    retry_after = max(1, int(self.window_seconds - (now - q[0])))
+                rows = (
+                    db.query(LoginAttempt.attempted_at)
+                    .filter(LoginAttempt.rate_key == key, LoginAttempt.attempted_at > cutoff)
+                    .order_by(LoginAttempt.attempted_at.asc())
+                    .all()
+                )
+                if len(rows) >= self.max_attempts:
+                    oldest = rows[0][0]
+                    retry_after = max(1, int(self.window_seconds - (now - oldest)))
+                    db.commit()
                     return False, retry_after
-        return True, 0
+            db.commit()
+            return True, 0
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def record_failure(self, client_ip: str, username: str = "") -> None:
         now = time.time()
-        with self._lock:
-            ip_key = f"ip:{client_ip}"
-            self._prune_locked(ip_key, now)
-            self._attempts[ip_key].append(now)
+        cutoff = now - self.window_seconds
+        db = database.SessionLocal()
+        try:
+            db.query(LoginAttempt).filter(LoginAttempt.attempted_at <= cutoff).delete(synchronize_session=False)
+            db.add(LoginAttempt(rate_key=f"ip:{client_ip}", attempted_at=now))
             if username:
-                pair_key = f"ip_user:{client_ip}:{username.lower()}"
-                self._prune_locked(pair_key, now)
-                self._attempts[pair_key].append(now)
+                db.add(LoginAttempt(rate_key=f"ip_user:{client_ip}:{username.lower()}", attempted_at=now))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def reset_for(self, client_ip: str, username: str = "") -> None:
-        with self._lock:
-            if username:
-                self._attempts.pop(f"ip_user:{client_ip}:{username.lower()}", None)
+        if not username:
+            return
+        db = database.SessionLocal()
+        try:
+            db.query(LoginAttempt).filter(
+                LoginAttempt.rate_key == f"ip_user:{client_ip}:{username.lower()}"
+            ).delete(synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def clear(self) -> None:
-        with self._lock:
-            self._attempts.clear()
+        db = database.SessionLocal()
+        try:
+            db.query(LoginAttempt).delete(synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
 
 def _int_env(name: str, default: int, minimum: int = 1) -> int:

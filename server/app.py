@@ -167,13 +167,6 @@ def _get_legacy_env() -> SQLQueryEnv:
         _legacy_env = SQLQueryEnv(seed=42)
     return _legacy_env
 
-# ── Legacy Job Store Compatibility Shim ─────────────────────────────────
-# Authoritative job storage lives in the `benchmark_jobs` database table via
-# `benchmark.persistence`. This empty dict is retained only for test fixtures
-# that call `jobs.clear()`; endpoints read/write exclusively through the DB.
-jobs: Dict[str, Dict[str, Any]] = {}
-_jobs_lock = threading.Lock()
-
 # ── Database Initialization ───────────────────────────────────────────────
 
 @app.on_event("startup")
@@ -242,12 +235,18 @@ def load_json_safe(file_path: Path) -> Optional[Dict[str, Any]]:
 
 
 def get_leaderboard_data() -> Optional[Dict[str, Any]]:
-    """Load leaderboard JSON from benchmark_output/."""
+    """Read leaderboard from the database first, falling back to baseline JSON if DB is empty."""
+    db_data = bp.get_leaderboard_from_db()
+    if db_data and db_data.get("rankings"):
+        return db_data
     return load_json_safe(OUTPUT_DIR / "leaderboard.json")
 
 
 def get_error_taxonomy_data() -> Optional[Dict[str, Any]]:
-    """Load error taxonomy JSON from benchmark_output/."""
+    """Read error taxonomy from the database first, falling back to baseline JSON if DB is empty."""
+    db_data = bp.get_error_taxonomy_from_db()
+    if db_data and db_data.get("global_error_rates"):
+        return db_data
     return load_json_safe(OUTPUT_DIR / "error_taxonomy.json")
 
 
@@ -3980,7 +3979,17 @@ async def session_reset(
 
     def _do_reset():
         with session_manager.use_session(session_id, owner_check=owner_check) as session:
-            return session.env.reset(task_id=task_id).model_dump()
+            obs = session.env.reset(task_id=task_id)
+            st = session.env.state()
+        bp.record_session_episode_state(
+            session_id=session_id,
+            task_id=st.task_id,
+            step_count=st.step_count,
+            done=st.done,
+            cumulative_reward=st.cumulative_reward,
+            last_episode_score=0.0,
+        )
+        return obs.model_dump()
 
     try:
         return await asyncio.to_thread(_do_reset)
@@ -4010,6 +4019,15 @@ async def session_step(
         action = SQLAction(query=query)
         with session_manager.use_session(session_id, owner_check=owner_check) as session:
             obs, reward, done, info = session.env.step(action)
+            st = session.env.state()
+        bp.record_session_episode_state(
+            session_id=session_id,
+            task_id=st.task_id,
+            step_count=st.step_count,
+            done=bool(done),
+            cumulative_reward=st.cumulative_reward,
+            last_episode_score=float(info.get("episode_score", 0.0)),
+        )
         return {
             "observation": obs.model_dump(),
             "reward": reward.model_dump(),

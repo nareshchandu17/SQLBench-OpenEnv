@@ -86,9 +86,11 @@ def test_postgres_schema_and_all_seven_models(pg_engine, pg_session_factory):
         "leaderboard_view",
         "benchmark_jobs",
         "session_records",
+        "revoked_tokens",
+        "login_attempts",
     }
     assert expected.issubset(tables)
-    assert database.get_current_schema_revision(pg_engine) == "0001_initial_schema"
+    assert database.get_current_schema_revision(pg_engine) == "0002_db_auth_session_state"
 
 
 def test_postgres_auth_user_uniqueness_and_rollback(pg_session_factory):

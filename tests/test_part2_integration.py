@@ -241,3 +241,40 @@ def test_leaderboard_view_projection_updated_on_completion(isolated_db):
         assert row.tasks_solved == 1
         assert row.total_tasks == 1
         assert row.easy_avg == pytest.approx(0.75)
+
+
+def test_session_episode_state_and_db_backed_leaderboard_taxonomy(isolated_db):
+    owner_id = _create_user(isolated_db, username="epuser", email="epuser@test.local")
+    bp.record_session_created("s-ep-1", owner_id, seed=99, session_factory=isolated_db)
+    bp.record_session_episode_state(
+        "s-ep-1",
+        task_id="fix_join_logic",
+        step_count=3,
+        done=False,
+        cumulative_reward=0.65,
+        last_episode_score=0.72,
+        session_factory=isolated_db,
+    )
+    with isolated_db() as db:
+        rec = db.query(SessionRecord).filter_by(session_id="s-ep-1").first()
+        assert rec.current_task_id == "fix_join_logic"
+        assert rec.step_count == 3
+        assert rec.done is False
+        assert rec.cumulative_reward == pytest.approx(0.65)
+        assert rec.last_episode_score == pytest.approx(0.72)
+
+    bp.create_benchmark_run_record("r-tax", [{"id": "m-t", "name": "TaxModel"}], [{"id": "t1", "difficulty": "easy"}], {}, session_factory=isolated_db)
+    bp.save_task_result(
+        "r-tax", {"id": "m-t", "name": "TaxModel"}, {"id": "t1", "difficulty": "easy"},
+        TaskResult("t1", "easy", 0.2, 5, False, "syntax_error", 0.0, 1.0),
+        session_factory=isolated_db,
+    )
+    bp.finalize_benchmark_summary("r-tax", status="completed", session_factory=isolated_db)
+
+    lb = bp.get_leaderboard_from_db(session_factory=isolated_db)
+    assert lb is not None and lb["source"] == "database"
+    assert lb["rankings"][0]["model_name"] == "TaxModel"
+
+    tax = bp.get_error_taxonomy_from_db(session_factory=isolated_db)
+    assert tax is not None and tax["source"] == "database"
+    assert tax["global_error_rates"]["syntax_error"] == pytest.approx(100.0)

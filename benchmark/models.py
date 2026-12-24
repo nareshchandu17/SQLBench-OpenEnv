@@ -300,8 +300,37 @@ class SessionRecord(Base):
     closed_at = Column(DateTime(timezone=True), nullable=True)
     termination_reason = Column(String(64), nullable=True)
 
+    # Serializable episode snapshot (never stores live sqlite3 connections/locks)
+    current_task_id = Column(String(128), nullable=True, index=True)
+    step_count = Column(Integer, default=0, nullable=False)
+    done = Column(Boolean, default=False, nullable=False)
+    cumulative_reward = Column(Float, default=0.0, nullable=False)
+    last_episode_score = Column(Float, default=0.0, nullable=False)
+
     # Relationships
     owner = relationship("User", back_populates="session_records")
+
+
+class RevokedToken(Base):
+    """Database-backed JWT revocation denylist keyed by token `jti`."""
+    __tablename__ = "revoked_tokens"
+
+    jti = Column(String(64), primary_key=True, index=True, nullable=False)
+    expires_at = Column(Float, nullable=False, index=True)  # Unix timestamp for fast pruning
+    revoked_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class LoginAttempt(Base):
+    """Database-backed sliding-window login failure log for rate limiting."""
+    __tablename__ = "login_attempts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rate_key = Column(String(255), nullable=False, index=True)
+    attempted_at = Column(Float, nullable=False, index=True)  # Unix timestamp
+
+    __table_args__ = (
+        Index("idx_login_attempts_key_time", "rate_key", "attempted_at"),
+    )
 
 
 # Helper functions for database operations

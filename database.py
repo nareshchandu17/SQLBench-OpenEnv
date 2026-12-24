@@ -246,7 +246,7 @@ def get_current_schema_revision(target_engine: Optional[Engine] = None) -> Optio
 
 
 def verify_schema_revision(
-    expected_revision: str = "0001_initial_schema",
+    expected_revision: str = "0002_db_auth_session_state",
     target_engine: Optional[Engine] = None,
 ) -> None:
     """
