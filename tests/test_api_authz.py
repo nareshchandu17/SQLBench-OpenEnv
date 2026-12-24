@@ -242,3 +242,15 @@ def test_public_leaderboard_and_tasks_no_auth_and_no_ground_truth(client):
         assert "schema" in t
         assert "ground_truth_query" not in t
         assert "expected_result" not in t
+
+
+def test_custom_404_html_for_browser_and_json_for_api(client):
+    html_r = client.get("/nonexistent-page", headers={"Accept": "text/html"})
+    assert html_r.status_code == 404
+    assert "text/html" in html_r.headers.get("content-type", "")
+    assert "404 — SQLBench-OpenEnv" in html_r.text
+    assert "SELECT * FROM routes" in html_r.text
+
+    api_r = client.get("/api/nonexistent", headers={"Accept": "application/json"})
+    assert api_r.status_code == 404
+    assert "application/json" in api_r.headers.get("content-type", "")

@@ -26,6 +26,7 @@ from datetime import datetime
 from fastapi import FastAPI, Body, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from dataclasses import asdict
 
 from sql_query_env.environment import SQLQueryEnv
@@ -87,6 +88,48 @@ app = FastAPI(
     description="Interactive benchmark dashboard for SQL query debugging environment",
     version="1.1.0",
 )
+
+# ── Custom HTML 404 Page (browser requests only; APIs keep JSON 404) ────────
+_CUSTOM_404_PATH = Path(__file__).parent / "static" / "404.html"
+_API_PREFIXES = (
+    "/api/",
+    "/auth/",
+    "/session/",
+    "/sessions",
+    "/jobs",
+    "/status/",
+    "/results/",
+    "/leaderboard",
+    "/error_taxonomy",
+    "/health",
+    "/tasks",
+    "/reset",
+    "/step",
+    "/state",
+    "/run-benchmark",
+)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def custom_http_exception_handler(request: Request, exc: StarletteHTTPException):
+    accept = request.headers.get("accept", "").lower()
+    path = request.url.path
+    is_api_route = path.startswith(_API_PREFIXES)
+    if (
+        exc.status_code == 404
+        and "text/html" in accept
+        and not is_api_route
+        and _CUSTOM_404_PATH.exists()
+    ):
+        return HTMLResponse(
+            content=_CUSTOM_404_PATH.read_text(encoding="utf-8"),
+            status_code=404,
+        )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=exc.headers,
+    )
 
 # ── CORS ────────────────────────────────────────────────────────────────────
 # Explicit allowlist from ALLOWED_ORIGINS (comma-separated). In dev, defaults

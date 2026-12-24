@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>404 — SQLBench-OpenEnv</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@200;300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #050506;
+      --surface: #0a0b0d;
+      --line: rgba(255, 255, 255, 0.08);
+      --line-hover: rgba(255, 255, 255, 0.22);
+      --ink: #f5f5f7;
+      --ink-2: #8b8d94;
+      --ink-3: #4b4e57;
+      --mint: #34d399;
+      --crimson: #ef4444;
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      overflow-x: hidden;
+    }
+
+    /* Whisper-quiet Metronome data-wave canvas */
+    #waveCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 0;
+      pointer-events: none;
+    }
+
+    /* Soft ambient spotlight following cursor */
+    .ambient {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+      pointer-events: none;
+      background: radial-gradient(
+        640px circle at var(--mx, 50%) var(--my, 46%),
+        rgba(52, 211, 153, 0.055),
+        transparent 65%
+      );
+    }
+
+    /* Museum-clean 3-row viewport layout */
+    .page {
+      position: relative;
+      z-index: 2;
+      min-height: 100vh;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      padding: 0 clamp(24px, 5vw, 72px);
+    }
+
+    /* Ultra-minimal top bar */
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 28px 0;
+    }
+
+    .brand {
+      border: none;
+      background: none;
+      padding: 0;
+      color: var(--ink-2);
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      transition: color 0.2s ease;
+    }
+
+    .brand:hover {
+      color: var(--ink);
+    }
+
+    .status-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-3);
+      letter-spacing: 0.04em;
+    }
+
+    .status-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--mint);
+      opacity: 0.85;
+    }
+
+    /* Monumental Centerpiece */
+    .center {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 20px 0 40px;
+    }
+
+    .hero-404 {
+      margin: 0;
+      font-family: var(--sans);
+      font-size: clamp(164px, 29vw, 370px);
+      font-weight: 200;
+      line-height: 0.82;
+      letter-spacing: -0.085em;
+      user-select: none;
+      cursor: pointer;
+      font-variant-numeric: tabular-nums;
+      /* Specular anodized-metal light sweep tied to cursor */
+      background: radial-gradient(
+        420px circle at var(--lx, 50%) var(--ly, 35%),
+        #ffffff 0%,
+        #d4d7de 34%,
+        #5b606b 78%,
+        #2d3038 100%
+      );
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      transition: transform 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+      will-change: transform;
+    }
+
+    .hero-404:hover {
+      transform: scale(1.015);
+    }
+
+    /* Single razor-clean interactive SQL line */
+    .sql-line-wrap {
+      margin-top: clamp(32px, 5vh, 56px);
+      width: 100%;
+      max-width: 620px;
+    }
+
+    .sql-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--line);
+      transition: border-color 0.25s ease;
+    }
+
+    .sql-bar:focus-within {
+      border-bottom-color: rgba(52, 211, 153, 0.55);
+    }
+
+    .sql-prompt {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--mint);
+      opacity: 0.85;
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .sql-field {
+      width: 100%;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 13px;
+      letter-spacing: -0.01em;
+      caret-color: var(--mint);
+    }
+
+    .sql-enter {
+      border: none;
+      background: none;
+      padding: 2px 0 2px 12px;
+      color: var(--ink-3);
+      font-family: var(--mono);
+      font-size: 11px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: color 0.18s ease;
+    }
+
+    .sql-enter:hover {
+      color: var(--ink);
+    }
+
+    .sql-result {
+      margin-top: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+      text-align: left;
+      min-height: 20px;
+      transition: opacity 0.2s ease;
+    }
+
+    .sql-result .zero {
+      color: var(--ink-2);
+    }
+
+    .sql-result .accent {
+      color: var(--mint);
+    }
+
+    .sql-result .blocked {
+      color: var(--crimson);
+    }
+
+    /* Clean inline results list when user runs SELECT * FROM routes; */
+    .route-results {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 24px;
+      text-align: left;
+    }
+
+    .route-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border: none;
+      border-bottom: 1px solid var(--line);
+      background: none;
+      padding: 8px 0;
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: color 0.18s ease, border-color 0.18s ease;
+    }
+
+    .route-item:hover {
+      color: var(--ink);
+      border-bottom-color: var(--mint);
+    }
+
+    .route-item .r-path {
+      color: var(--mint);
+    }
+
+    /* Pure Vercel bottom navigation */
+    .bottom {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 26px 0 32px;
+      border-top: 1px solid var(--line);
+    }
+
+    .links {
+      display: flex;
+      align-items: center;
+      gap: clamp(22px, 4vw, 48px);
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .nav-item {
+      position: relative;
+      border: none;
+      background: none;
+      padding: 4px 0;
+      color: var(--ink-2);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      font-weight: 400;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      transition: color 0.22s ease;
+    }
+
+    .nav-item::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -2px;
+      height: 1px;
+      background: var(--ink);
+      transform: scaleX(0);
+      transform-origin: left;
+      transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .nav-item:hover {
+      color: var(--ink);
+    }
+
+    .nav-item:hover::after {
+      transform: scaleX(1);
+    }
+
+    /* Minimal slide-over inspector sheet */
+    .mask {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      background: rgba(3, 4, 5, 0.72);
+      backdrop-filter: blur(8px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.26s ease;
+    }
+
+    .mask.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .sheet {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(440px, 100vw);
+      z-index: 21;
+      background: var(--surface);
+      border-left: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 0.36s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .sheet.open {
+      transform: translateX(0);
+    }
+
+    .sheet-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 24px 28px;
+      border-bottom: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .sheet-close {
+      border: none;
+      background: none;
+      color: var(--ink-3);
+      font-family: var(--mono);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .sheet-close:hover {
+      color: var(--ink);
+    }
+
+    .sheet-body {
+      padding: 28px;
+      flex: 1;
+      overflow-y: auto;
+      font-size: 14px;
+      line-height: 1.65;
+      color: var(--ink-2);
+    }
+
+    .sheet-code {
+      margin-top: 18px;
+      padding: 16px;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      background: #060708;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #d4d7de;
+      white-space: pre;
+      overflow-x: auto;
+      line-height: 1.6;
+    }
+
+    .sheet-foot {
+      padding: 20px 28px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+
+    .copy-btn {
+      border: 1px solid var(--line-hover);
+      background: none;
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 7px 14px;
+      cursor: pointer;
+      transition: border-color 0.2s ease, color 0.2s ease;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--mint);
+      color: var(--mint);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      right: 28px;
+      z-index: 30;
+      padding: 10px 14px;
+      border: 1px solid var(--line-hover);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 640px) {
+      .route-results {
+        grid-template-columns: 1fr;
+      }
+      .sql-field {
+        font-size: 12px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="waveCanvas" aria-hidden="true"></canvas>
+  <div class="ambient" id="ambient" aria-hidden="true"></div>
+
+  <div class="page">
+    <header class="top">
+      <button type="button" class="brand" id="brandBtn">SQLBench-OpenEnv</button>
+      <span class="status-tag">
+        <span class="status-dot"></span>
+        <span>HTTP 404</span>
+      </span>
+    </header>
+
+    <main class="center">
+      <h1 class="hero-404" id="hero404" title="Click to pulse">404</h1>
+
+      <div class="sql-line-wrap">
+        <div class="sql-bar">
+          <span class="sql-prompt">&gt;</span>
+          <input
+            id="sqlField"
+            class="sql-field"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            aria-label="SQL route query"
+            value="SELECT * FROM routes WHERE path = '/unknown';"
+          />
+          <button type="button" class="sql-enter" id="runBtn" title="Run query (Enter) · Tab to cycle">↵</button>
+        </div>
+        <div class="sql-result" id="sqlResult" aria-live="polite">
+          <span class="zero">0 rows returned</span>
+        </div>
+      </div>
+    </main>
+
+    <footer class="bottom">
+      <nav class="links" aria-label="Primary endpoints">
+        <button type="button" class="nav-item" data-route="/">Leaderboard</button>
+        <button type="button" class="nav-item" data-route="/docs">API Docs</button>
+        <button type="button" class="nav-item" data-route="/openapi.json">OpenAPI</button>
+        <button type="button" class="nav-item" data-route="/health">Health</button>
+      </nav>
+    </footer>
+  </div>
+
+  <!-- Minimalist Route Inspector Sheet -->
+  <div class="mask" id="mask"></div>
+  <aside class="sheet" id="sheet" aria-hidden="true">
+    <div class="sheet-head">
+      <span id="sheetTitle">GET /</span>
+      <button type="button" class="sheet-close" id="sheetClose">ESC</button>
+    </div>
+    <div class="sheet-body" id="sheetBody"></div>
+    <div class="sheet-foot">
+      <span id="sheetStatus">200 OK</span>
+      <button type="button" class="copy-btn" id="sheetCopy">Copy Curl</button>
+    </div>
+  </aside>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const ROUTES = [
+        {
+          path: '/',
+          name: 'Leaderboard',
+          status: '200 OK',
+          summary: 'Public read-only benchmark dashboard showing LLM pass rates across all 6 SQLite debugging tasks.',
+          payload: JSON.stringify({
+            benchmark: 'SQLBench-OpenEnv v1.1.0',
+            leaderboard: [
+              { model: 'Qwen2.5-Coder 32B', avg_score: 0.593, solved: '3/6' },
+              { model: 'GPT-4o-mini', avg_score: 0.520, solved: '2/6' },
+              { model: 'Ling-2.6-1T (Free)', avg_score: 0.023, solved: '0/6' }
+            ]
+          }, null, 2)
+        },
+        {
+          path: '/docs',
+          name: 'API Docs',
+          status: '200 OK',
+          summary: 'Interactive FastAPI Swagger documentation for OpenEnv sessions, actions, and authentication.',
+          payload: 'GET  /health\nGET  /api/leaderboard\nPOST /auth/login\nPOST /session/create\nPOST /session/{id}/reset\nPOST /session/{id}/step'
+        },
+        {
+          path: '/openapi.json',
+          name: 'OpenAPI',
+          status: '200 OK',
+          summary: 'Machine-readable OpenAPI 3.1 schema for typed SDK generation and AI agent discovery.',
+          payload: JSON.stringify({
+            openapi: '3.1.0',
+            info: { title: 'SQLBench-OpenEnv', version: '1.1.0' },
+            paths: { '/health': { get: {} }, '/api/leaderboard': { get: {} }, '/session/{id}/step': { post: {} } }
+          }, null, 2)
+        },
+        {
+          path: '/health',
+          name: 'Health',
+          status: '200 OK',
+          summary: 'Live container and SQLite authorizer sandbox health probe.',
+          payload: JSON.stringify({
+            status: 'healthy',
+            version: '1.1.0',
+            sandbox: 'sqlite3-authorizer-strict'
+          }, null, 2)
+        }
+      ];
+
+      // --- 1. Whisper-Quiet Metronome Ribbon/Data-Pulse Canvas ---
+      const canvas = document.getElementById('waveCanvas');
+      const ctx = canvas.getContext('2d');
+      const ambient = document.getElementById('ambient');
+      const hero404 = document.getElementById('hero404');
+
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let rafId = null;
+      let mouse = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.45, tx: window.innerWidth * 0.5, ty: window.innerHeight * 0.45 };
+      let pulse = { active: false, x: 0, y: 0, r: 0, color: 'mint' };
+
+      function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(window.innerWidth * dpr);
+        canvas.height = Math.floor(window.innerHeight * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      function firePulse(x, y, color) {
+        pulse.active = true;
+        pulse.x = x;
+        pulse.y = y;
+        pulse.r = 16;
+        pulse.color = color || 'mint';
+      }
+
+      function draw(now) {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        const t = now * 0.00055;
+
+        // Smooth damped pointer interpolation
+        mouse.x += (mouse.tx - mouse.x) * 0.08;
+        mouse.y += (mouse.ty - mouse.y) * 0.08;
+
+        ctx.clearRect(0, 0, w, h);
+
+        if (pulse.active) {
+          pulse.r += 16;
+          if (pulse.r > Math.hypot(w, h)) pulse.active = false;
+        }
+
+        // Clean horizontal data-wave ribbons (quiet, sculptural, zero noise)
+        const lines = 11;
+        const startY = h * 0.22;
+        const endY = h * 0.78;
+
+        for (let i = 0; i < lines; i++) {
+          const baseY = startY + (i / (lines - 1)) * (endY - startY);
+          const distY = Math.abs(baseY - mouse.y);
+          const influenceY = Math.max(0, 1 - distY / 240);
+
+          ctx.beginPath();
+          const step = 14;
+          for (let x = 0; x <= w + step; x += step) {
+            const dx = x - mouse.x;
+            const d = Math.hypot(dx, baseY - mouse.y);
+            const lift = d < 260 ? Math.cos((d / 260) * Math.PI * 0.5) * 26 : 0;
+
+            let waveRing = 0;
+            if (pulse.active) {
+              const pd = Math.abs(Math.hypot(x - pulse.x, baseY - pulse.y) - pulse.r);
+              if (pd < 80) waveRing = Math.cos((pd / 80) * Math.PI * 0.5) * 18;
+            }
+
+            const drift = Math.sin(x * 0.0038 + t * 1.4 + i * 0.55) * 11
+                        + Math.cos(x * 0.0018 - t * 0.9 + i * 0.3) * 6;
+            const y = baseY + drift - lift - waveRing;
+
+            if (x === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+
+          if (pulse.active && pulse.color === 'crimson') {
+            ctx.strokeStyle = 'rgba(239, 68, 68, ' + (0.04 + influenceY * 0.14).toFixed(3) + ')';
+          } else {
+            ctx.strokeStyle = 'rgba(52, 211, 153, ' + (0.032 + influenceY * 0.13).toFixed(3) + ')';
+          }
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        if (!reduced) {
+          rafId = requestAnimationFrame(draw);
+        }
+      }
+
+      // --- 2. Interactive SQL Single-Line Console ---
+      const sqlField = document.getElementById('sqlField');
+      const sqlResult = document.getElementById('sqlResult');
+      const runBtn = document.getElementById('runBtn');
+      const PRESETS = [
+        'SELECT * FROM routes;',
+        "SELECT * FROM routes WHERE path = '/health';",
+        'DROP TABLE routes;',
+        "SELECT * FROM routes WHERE path = '/unknown';"
+      ];
+      let presetIdx = 0;
+
+      function esc(s) {
+        return String(s).replace(/[&<>"']/g, function (c) {
+          return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+        });
+      }
+
+      function runSql(raw) {
+        const q = raw.trim();
+        const upper = q.toUpperCase();
+
+        if (!q) {
+          sqlResult.innerHTML = '<span class="zero">0 rows returned · press Tab to cycle queries</span>';
+          return;
+        }
+
+        const blocked = upper.match(/\b(DROP|DELETE|INSERT|UPDATE|ALTER|ATTACH|PRAGMA|ZEROBLOB)\b/);
+        if (blocked) {
+          firePulse(window.innerWidth * 0.5, window.innerHeight * 0.5, 'crimson');
+          sqlResult.innerHTML = '<span class="blocked">blocked by SQLite authorizer (\'' + esc(blocked[1]) + '\' denied)</span>';
+          return;
+        }
+
+        if (!/^(SELECT|WITH)\b/i.test(q)) {
+          firePulse(window.innerWidth * 0.5, window.innerHeight * 0.5, 'crimson');
+          sqlResult.innerHTML = '<span class="blocked">only read-only SELECT or WITH queries are permitted</span>';
+          return;
+        }
+
+        let rows = ROUTES.slice();
+        const m = q.match(/path\s*=\s*['"]([^'"]+)['"]/i);
+        if (m) {
+          rows = rows.filter(function (r) { return r.path === m[1]; });
+        }
+
+        if (rows.length === 0) {
+          sqlResult.innerHTML = '<span class="zero">0 rows returned</span>';
+          return;
+        }
+
+        firePulse(window.innerWidth * 0.5, window.innerHeight * 0.5, 'mint');
+        let html = '<span class="accent">' + rows.length + ' row' + (rows.length > 1 ? 's' : '') + ' returned</span>';
+        html += '<div class="route-results">';
+        rows.forEach(function (r) {
+          html += '<button type="button" class="route-item" data-route="' + esc(r.path) + '">' +
+            '<span class="r-path">' + esc(r.path) + '</span>' +
+            '<span>' + esc(r.name) + '</span></button>';
+        });
+        html += '</div>';
+        sqlResult.innerHTML = html;
+      }
+
+      // --- 3. Slide-Over Inspector Sheet ---
+      const mask = document.getElementById('mask');
+      const sheet = document.getElementById('sheet');
+      const sheetTitle = document.getElementById('sheetTitle');
+      const sheetBody = document.getElementById('sheetBody');
+      const sheetStatus = document.getElementById('sheetStatus');
+      const sheetClose = document.getElementById('sheetClose');
+      const sheetCopy = document.getElementById('sheetCopy');
+      const toast = document.getElementById('toast');
+      let currentRoute = ROUTES[0];
+      let toastTimer = null;
+
+      function openSheet(path) {
+        const r = ROUTES.find(function (item) { return item.path === path; }) || ROUTES[0];
+        currentRoute = r;
+        sheetTitle.textContent = 'GET ' + r.path;
+        sheetStatus.textContent = r.status;
+        sheetBody.innerHTML =
+          '<p style="margin:0;color:var(--ink);">' + esc(r.summary) + '</p>' +
+          '<div class="sheet-code">' + esc(r.payload) + '</div>';
+        sheet.classList.add('open');
+        mask.classList.add('open');
+        sheet.setAttribute('aria-hidden', 'false');
+      }
+
+      function closeSheet() {
+        sheet.classList.remove('open');
+        mask.classList.remove('open');
+        sheet.setAttribute('aria-hidden', 'true');
+      }
+
+      function notify(msg) {
+        toast.textContent = msg;
+        toast.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 2000);
+      }
+
+      function copyText(text, label) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () { notify(label); }).catch(function () { fallbackCopy(text, label); });
+        } else {
+          fallbackCopy(text, label);
+        }
+      }
+
+      function fallbackCopy(text, label) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          notify(label);
+        } catch (_) {
+          notify('Copy unavailable');
+        }
+      }
+
+      // --- 4. Wire Events ---
+      window.addEventListener('mousemove', function (e) {
+        mouse.tx = e.clientX;
+        mouse.ty = e.clientY;
+        ambient.style.setProperty('--mx', e.clientX + 'px');
+        ambient.style.setProperty('--my', e.clientY + 'px');
+
+        const rect = hero404.getBoundingClientRect();
+        const lx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+        const ly = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100;
+        hero404.style.setProperty('--lx', lx.toFixed(1) + '%');
+        hero404.style.setProperty('--ly', ly.toFixed(1) + '%');
+      });
+
+      window.addEventListener('resize', function () {
+        resize();
+        if (reduced) draw(performance.now());
+      });
+
+      hero404.addEventListener('click', function (e) {
+        firePulse(e.clientX, e.clientY, 'mint');
+      });
+
+      runBtn.addEventListener('click', function () { runSql(sqlField.value); });
+
+      sqlField.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          runSql(sqlField.value);
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          sqlField.value = PRESETS[presetIdx % PRESETS.length];
+          presetIdx++;
+        }
+      });
+
+      sqlResult.addEventListener('click', function (e) {
+        const item = e.target.closest('.route-item');
+        if (item) openSheet(item.getAttribute('data-route'));
+      });
+
+      document.querySelectorAll('.nav-item').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          openSheet(btn.getAttribute('data-route'));
+        });
+      });
+
+      document.getElementById('brandBtn').addEventListener('click', function () { openSheet('/'); });
+      sheetClose.addEventListener('click', closeSheet);
+      mask.addEventListener('click', closeSheet);
+      document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeSheet(); });
+
+      sheetCopy.addEventListener('click', function () {
+        copyText('curl -i https://nareshchandu18-my-openenv.hf.space' + currentRoute.path, 'Copied curl for ' + currentRoute.path);
+      });
+
+      window.addEventListener('load', function () {
+        resize();
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(draw);
+      });
+    })();
+  </script>
+</body>
+</html>
