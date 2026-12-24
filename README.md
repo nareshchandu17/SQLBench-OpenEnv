@@ -27,17 +27,32 @@ compared directly.
 
 ---
 
-## Leaderboard (seed=42, 2026-08-23)
+## Leaderboard (seed=42, 2026-12-24)
 
 | Rank | Model | Easy | Medium | Hard | Avg | Solved |
 |---|---|---|---|---|---|---|
-| 1 | Qwen2.5-Coder 32B | 0.85 | 0.62 | 0.31 | **0.593** | 3/6 |
-| 2 | GPT-4o-mini | 0.78 | 0.54 | 0.24 | **0.520** | 2/6 |
-| 3 | Ling-2.6-1T (Free) | 0.00 | 0.00 | 0.07 | **0.023** | 0/6 |
+| 1 | Particle-1 (Free) | 1.00 | 1.00 | 0.50 | **0.833** | 5/6 |
+| 2 | Nemotron 3.5 Lightning (Free) | 1.00 | 1.00 | 0.00 | **0.667** | 4/6 |
+| 3 | Gemma 4 26B A4B (Free) | 0.03 | 0.50 | 0.50 | **0.344** | 2/6 |
 
 Reproduce with `python run_benchmark.py`. Full per-task breakdown in
 [`benchmark_output/benchmark_results.json`](benchmark_output/benchmark_results.json).
 Design decisions and grader rationale in [BENCHMARK_CARD.md](BENCHMARK_CARD.md).
+
+---
+
+## Dashboard Screenshots
+
+Live demo: https://huggingface.co/spaces/nareshchandu18/my-openenv
+
+### Overview & Leaderboard
+![SQLBench-OpenEnv Dashboard Overview and Leaderboard](assets/dashboard-leaderboard.jpg)
+
+### Model Performance, Difficulty Analysis & Error Distribution
+![SQLBench-OpenEnv Model Performance and Analytics](assets/dashboard-analytics.jpg)
+
+### SQL Benchmark Tasks
+![SQLBench-OpenEnv SQL Benchmark Tasks](assets/dashboard-tasks.jpg)
 
 ---
 
