@@ -281,7 +281,7 @@ class BenchmarkRunner:
         total_auth_errors = 0
         total_provider_errors = 0
         task_cfg = next(t for t in self.benchmark_tasks if t["id"] == task_id)
-        episode_deadline = min(self._deadline or float("inf"), t0 + self.timeout_seconds)
+        episode_deadline = min(self._deadline or float("inf"), time.monotonic() + self.timeout_seconds)
         for step in range(task_cfg["max_steps"]):
             if time.monotonic() >= episode_deadline:
                 api_errors.append("Episode deadline exceeded")
