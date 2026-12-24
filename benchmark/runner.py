@@ -386,12 +386,14 @@ class BenchmarkRunner:
                 break
 
         # Classify the final-step error
-        error_cat = classify_error(
-            error_message=last_error,
-            agent_result=last_result,
-            expected_result=[],  # grader handles internally
-            query=last_query,
-            episode_score=episode_score,
+        error_cat = (
+            "provider_error" if api_errors else classify_error(
+                error_message=last_error,
+                agent_result=last_result,
+                expected_result=[],  # grader handles internally
+                query=last_query,
+                episode_score=episode_score,
+            )
         )
 
         duration = time.time() - t0
