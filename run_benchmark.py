@@ -86,13 +86,48 @@ def main():
 
     # Run benchmark
     print(f"\nRunning benchmark (run_id={run_id})...\n")
+    expected_total = len(runner.config["models"]) * len(runner.benchmark_tasks)
     try:
         results = runner.run()
+        provider_failures = [
+            pf.to_dict() if hasattr(pf, "to_dict") else dict(pf)
+            for mr in results
+            for pf in (getattr(mr, "provider_failures", None) or [])
+        ]
+        completed_count = sum(len(mr.task_results) for mr in results)
+        has_provider_failures = bool(provider_failures) or completed_count < expected_total
+
         bp.save_model_performances_for_run(
             run_id=run_id,
             total_tasks_per_model=len(runner.benchmark_tasks),
         )
+        if has_provider_failures:
+            error_msg = (
+                f"Benchmark incomplete: {len(provider_failures)} provider failure(s), "
+                f"{completed_count}/{expected_total} tasks completed"
+            )
+            bp.finalize_benchmark_summary(
+                run_id=run_id,
+                status="failed",
+                error_summary={
+                    "error": error_msg,
+                    "provider_failures": provider_failures,
+                },
+            )
+            Path(OUTPUT_DIR).mkdir(exist_ok=True)
+            generate_leaderboard(
+                results,
+                output_dir=OUTPUT_DIR,
+                run_status="failed",
+                publish_leaderboard=False,
+            )
+            print(f"\n[FAILED] {error_msg}")
+            print("Completed task results were preserved; published leaderboard was NOT updated.")
+            sys.exit(1)
+
         bp.finalize_benchmark_summary(run_id=run_id, status="completed")
+    except SystemExit:
+        raise
     except Exception as exc:
         bp.save_model_performances_for_run(run_id=run_id)
         bp.finalize_benchmark_summary(

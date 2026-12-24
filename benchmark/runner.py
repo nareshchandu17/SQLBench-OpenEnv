@@ -16,6 +16,7 @@ import time
 import random
 import textwrap
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from dataclasses import dataclass, field, asdict
@@ -49,6 +50,7 @@ from benchmark.retry import (
     BillingError,
     TimeoutError,
     ProviderUnavailableError,
+    NetworkError,
     InvalidResponseError,
     ProviderError,
 )
@@ -133,11 +135,66 @@ class TaskResult:
 
 
 @dataclass
+class ProviderFailure:
+    """Structured record for an infrastructure/provider failure (never a SQL result)."""
+    model_id: str
+    model_name: str
+    task_id: str
+    difficulty: str
+    failure_category: str
+    message: str
+    retry_attempts: int = 0
+    retry_metrics: Dict[str, Any] = field(default_factory=dict)
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    step: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+class ProviderExecutionError(RuntimeError):
+    """Raised when an LLM provider call fails and must not be graded as SQL."""
+
+    def __init__(self, failure: ProviderFailure):
+        self.failure = failure
+        super().__init__(f"{failure.failure_category}: {failure.message}")
+
+
+def _sanitize_provider_message(message: str) -> str:
+    """Sanitize provider error strings so secrets/tokens are never exposed."""
+    try:
+        from auth import sanitize_error_message
+        return sanitize_error_message(message)
+    except Exception:
+        return "Provider request failed"
+
+
+def _provider_failure_category(exc: Exception) -> str:
+    """Map a provider exception class to a stable failure category."""
+    if isinstance(exc, RateLimitError):
+        return "rate_limit_exhausted"
+    if isinstance(exc, AuthenticationError):
+        return "authentication_failure"
+    if isinstance(exc, BillingError):
+        return "billing_failure"
+    if isinstance(exc, ProviderUnavailableError):
+        return "provider_unavailable"
+    if isinstance(exc, TimeoutError):
+        return "timeout_failure"
+    if isinstance(exc, NetworkError):
+        return "network_failure"
+    if isinstance(exc, InvalidResponseError):
+        return "invalid_provider_response"
+    return "provider_failure"
+
+
+@dataclass
 class ModelResult:
     model_id: str
     model_name: str
     task_results: List[TaskResult] = field(default_factory=list)
     error_counts: ErrorCounts = field(default_factory=ErrorCounts)
+    provider_failures: List[ProviderFailure] = field(default_factory=list)
 
     def score_by_difficulty(self) -> Dict[str, float]:
         by_diff: Dict[str, List[float]] = {}
@@ -202,8 +259,20 @@ class BenchmarkRunner:
         print("[DEBUG] credential_configured=true")
         # Don't create shared env — each thread will create its own
         # to avoid SQLite threading issues
-        self.max_steps = self.config["settings"]["max_steps_per_episode"]
-        self.seed = self.config["settings"]["seed"]
+        settings = self.config["settings"]
+        self.max_steps = int(settings["max_steps_per_episode"])
+        self.seed = settings["seed"]
+        self.timeout_seconds = float(settings.get("timeout_seconds", 300))
+        self.runs_per_task = int(settings.get("runs_per_task", 1))
+        if self.runs_per_task != 1:
+            raise ValueError(
+                f"runs_per_task={self.runs_per_task} is not supported yet by BenchmarkRunner; "
+                "set runs_per_task: 1 in benchmark/models.yaml."
+            )
+        if self.max_steps <= 0:
+            raise ValueError("max_steps_per_episode must be a positive integer.")
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive.")
 
         # Flatten task list from config
         self.benchmark_tasks: List[Dict] = []
@@ -245,6 +314,7 @@ class BenchmarkRunner:
         time.sleep(0.2)
         
         t0 = time.time()
+        deadline = time.monotonic() + self.timeout_seconds
         # Create fresh environment for this task and always close it in finally
         env = SQLQueryEnv(seed=self.seed)
         try:
@@ -253,6 +323,13 @@ class BenchmarkRunner:
                 seed=self.config["settings"]["seed"],
             )
             messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+            # Runner cap: never exceed either runner max_steps_per_episode or task max_steps
+            task_max_steps = getattr(obs, "max_steps", self.max_steps)
+            effective_max_steps = min(
+                self.max_steps,
+                int(task_max_steps) if isinstance(task_max_steps, (int, float)) and task_max_steps > 0 else self.max_steps,
+            )
 
             episode_score = 0.0
             total_reward = 0.0
@@ -271,21 +348,55 @@ class BenchmarkRunner:
             total_timeout_errors = 0
             total_auth_errors = 0
             total_provider_errors = 0
-            for step in range(self.max_steps):
+            for step in range(effective_max_steps):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    failure = ProviderFailure(
+                        model_id=model_cfg.get("id", model_cfg.get("name", "unknown")),
+                        model_name=model_cfg.get("name", model_cfg.get("id", "unknown")),
+                        task_id=task_id,
+                        difficulty=difficulty,
+                        failure_category="timeout_failure",
+                        message=f"Task exceeded configured timeout_seconds ({self.timeout_seconds:.0f}s)",
+                        retry_attempts=0,
+                        retry_metrics={},
+                        step=step + 1,
+                    )
+                    print(
+                        f"[PROVIDER_FAILURE] {failure.model_name} | {task_id} | "
+                        f"Step {step+1} | timeout_failure (wall-clock budget exhausted)"
+                    )
+                    raise ProviderExecutionError(failure)
+
                 # 1. Apply global throttling
                 throttle()
 
                 messages.append({"role": "user", "content": build_user_prompt(obs)})
 
-                # 2. Make API call with retry system
+                # 2. Make API call with retry system (clamped to remaining task budget)
                 raw = ""
+                remaining_after_throttle = deadline - time.monotonic()
+                if remaining_after_throttle <= 0:
+                    failure = ProviderFailure(
+                        model_id=model_cfg.get("id", model_cfg.get("name", "unknown")),
+                        model_name=model_cfg.get("name", model_cfg.get("id", "unknown")),
+                        task_id=task_id,
+                        difficulty=difficulty,
+                        failure_category="timeout_failure",
+                        message=f"Task exceeded configured timeout_seconds ({self.timeout_seconds:.0f}s)",
+                        retry_attempts=0,
+                        retry_metrics={},
+                        step=step + 1,
+                    )
+                    raise ProviderExecutionError(failure)
+
                 retry_config = RetryConfig(
                     max_retries=5,
                     base_delay=1.0,
                     max_delay=60.0,
                     exponential_base=2.0,
                     jitter_factor=0.1,
-                    request_timeout=30.0,
+                    request_timeout=min(30.0, max(1.0, remaining_after_throttle)),
                     respect_retry_after=True,
                 )
 
@@ -326,26 +437,37 @@ class BenchmarkRunner:
                               f"{metrics.timeout_errors} timeout, "
                               f"{metrics.provider_unavailable_errors} unavailable")
 
-                except RateLimitError:
-                    api_errors.append(f"Step {step+1}: Rate limited after max retries")
-                    raw = "SELECT * FROM sqlite_master LIMIT 0"
-                    print(f"[RATE_LIMITED] {model_cfg['name']} - Step {step+1} exhausted rate limits")
-                except AuthenticationError as e:
-                    api_errors.append(f"Step {step+1}: Authentication failed - {str(e)}")
-                    raw = "SELECT * FROM sqlite_master LIMIT 0"
-                    break
-                except BillingError as e:
-                    api_errors.append(f"Step {step+1}: Billing error - {str(e)}")
-                    raw = "SELECT * FROM sqlite_master LIMIT 0"
-                    break
-                except (TimeoutError, ProviderUnavailableError) as e:
-                    api_errors.append(f"Step {step+1}: Provider error after retries - {str(e)}")
-                    raw = "SELECT * FROM sqlite_master LIMIT 0"
-                    break
-                except (InvalidResponseError, ProviderError) as e:
-                    api_errors.append(f"Step {step+1}: API error - {str(e)}")
-                    raw = "SELECT * FROM sqlite_master LIMIT 0"
-                    break
+                except (
+                    RateLimitError,
+                    AuthenticationError,
+                    BillingError,
+                    TimeoutError,
+                    ProviderUnavailableError,
+                    NetworkError,
+                    InvalidResponseError,
+                    ProviderError,
+                ) as exc:
+                    retry_metrics = getattr(exc, "retry_metrics", None)
+                    metrics_dict = retry_metrics.to_dict() if hasattr(retry_metrics, "to_dict") else {}
+                    retry_attempts = int(metrics_dict.get("total_attempts", 0))
+                    category = _provider_failure_category(exc)
+                    sanitized_msg = _sanitize_provider_message(str(exc))
+                    failure = ProviderFailure(
+                        model_id=model_cfg.get("id", model_cfg.get("name", "unknown")),
+                        model_name=model_cfg.get("name", model_cfg.get("id", "unknown")),
+                        task_id=task_id,
+                        difficulty=difficulty,
+                        failure_category=category,
+                        message=sanitized_msg,
+                        retry_attempts=retry_attempts,
+                        retry_metrics=metrics_dict,
+                        step=step + 1,
+                    )
+                    print(
+                        f"[PROVIDER_FAILURE] {failure.model_name} | {task_id} | "
+                        f"Step {step+1} | {category} (attempts={retry_attempts})"
+                    )
+                    raise ProviderExecutionError(failure) from exc
 
                 sql = extract_sql(raw)
                 messages.append({"role": "assistant", "content": raw})
@@ -473,6 +595,15 @@ class BenchmarkRunner:
                             for err in tr.api_errors:
                                 print(f"      ⚠ API error: {err}")
 
+                        except ProviderExecutionError as exc:
+                            failure = exc.failure
+                            model_result.provider_failures.append(failure)
+                            print(
+                                f" PROVIDER FAILURE [{failure.failure_category}]: "
+                                f"{failure.message}"
+                            )
+                            continue
+
                         except Exception as e:
                             error_msg = str(e)
                             print(f" ERROR: {error_msg}")
@@ -523,6 +654,15 @@ class BenchmarkRunner:
 
                         for err in tr.api_errors:
                             print(f"      ⚠ API error: {err}")
+
+                    except ProviderExecutionError as exc:
+                        failure = exc.failure
+                        model_result.provider_failures.append(failure)
+                        print(
+                            f" PROVIDER FAILURE [{failure.failure_category}]: "
+                            f"{failure.message}"
+                        )
+                        continue
 
                     except Exception as e:
                         error_msg = str(e)

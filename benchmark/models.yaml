@@ -51,7 +51,10 @@ benchmark_tasks:
 
 # Evaluation settings
 settings:
-  max_steps_per_episode: 5     # 3 models × 6 tasks × 5 steps = 90 API calls max
-  runs_per_task: 1             # Increase to 3 for variance analysis
+  # Hard upper cap applied to ALL tasks (overrides higher task-definition budgets of 8/10/12).
+  # 3 models × 6 tasks × 5 steps = 90 max logical model-step slots (each step allows up to
+  # 5 HTTP retry attempts in benchmark/retry.py, so up to 450 HTTP requests worst-case).
+  max_steps_per_episode: 5
+  runs_per_task: 1             # Only 1 is currently supported by BenchmarkRunner (values != 1 raise ValueError)
   seed: 42
-  timeout_seconds: 300         # Per-task wall-clock timeout
+  timeout_seconds: 300         # Per-task wall-clock timeout enforced by BenchmarkRunner._run_episode()

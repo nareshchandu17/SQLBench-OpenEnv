@@ -360,11 +360,56 @@ def run_benchmark_background(job_id: str, owner_user_id: Optional[int] = None):
         runner._run_episode = tracked_run_episode
         results = runner.run()
 
-        # Persist model performance aggregates and finalize the existing summary
+        provider_failures = [
+            pf.to_dict() if hasattr(pf, "to_dict") else dict(pf)
+            for mr in results
+            for pf in (getattr(mr, "provider_failures", None) or [])
+        ]
+        completed_task_count = sum(len(mr.task_results) for mr in results)
+        has_provider_failures = bool(provider_failures) or completed_task_count < total_tasks
+
+        # Persist model performance aggregates from actually completed SQL task results
         bp.save_model_performances_for_run(
             run_id=run_id,
             total_tasks_per_model=len(runner.benchmark_tasks),
         )
+
+        if has_provider_failures:
+            sanitized_error = sanitize_error_message(
+                f"Benchmark incomplete: {len(provider_failures)} provider failure(s), "
+                f"{completed_task_count}/{total_tasks} tasks completed"
+            )
+            bp.finalize_benchmark_summary(
+                run_id=run_id,
+                status="failed",
+                error_summary={
+                    "error": sanitized_error,
+                    "provider_failures": provider_failures,
+                },
+            )
+            bp.update_job_progress(
+                job_id,
+                status="failed",
+                completed_tasks=completed_count,
+                error_message=sanitized_error,
+            )
+            # Write diagnostics only — do NOT overwrite the published leaderboard.
+            try:
+                from benchmark.leaderboard import generate_leaderboard
+                generate_leaderboard(
+                    results,
+                    OUTPUT_DIR,
+                    run_status="failed",
+                    publish_leaderboard=False,
+                )
+            except Exception as report_exc:
+                logger.warning(
+                    "Benchmark job %s failed cleanly in DB, but diagnostics export failed: %s",
+                    job_id,
+                    sanitize_error_message(str(report_exc)),
+                )
+            return
+
         bp.finalize_benchmark_summary(run_id=run_id, status="completed")
         bp.update_job_progress(job_id, status="completed", completed_tasks=completed_count)
 

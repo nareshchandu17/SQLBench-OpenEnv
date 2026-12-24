@@ -248,9 +248,10 @@ def generate_reports(results: List[Any], output_dir: str) -> None:
     from benchmark.leaderboard import save_leaderboard
     from benchmark.leaderboard import generate_error_taxonomy
     
-    # Generate leaderboard
+    # Generate leaderboard (only overwrites leaderboard.json on clean completed runs)
     leaderboard = generate_leaderboard(results, output_dir)
-    save_leaderboard(leaderboard, output_dir)
+    if leaderboard.get("published", True):
+        save_leaderboard(leaderboard, output_dir)
     
     # Generate error taxonomy
     taxonomy = generate_error_taxonomy(results, output_dir)

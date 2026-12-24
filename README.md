@@ -159,7 +159,7 @@ Only `SELECT` and `WITH` queries are permitted. Destructive operations (`DELETE`
 
 ### Tasks
 
-| ID | Difficulty | Max steps | Fault class |
+| ID | Difficulty | Task max steps | Fault class |
 |---|---|---|---|
 | `fix_syntax_simple` | easy | 5 | Missing comma in SELECT list |
 | `fix_table_name` | easy | 5 | Misspelled table identifier |
@@ -167,6 +167,8 @@ Only `SELECT` and `WITH` queries are permitted. Destructive operations (`DELETE`
 | `fix_aggregate_logic` | medium | 8 | Wrong GROUP BY / HAVING column |
 | `multi_constraint_query` | hard | 10 | Four simultaneous logic errors |
 | `ecommerce_supply_chain` | hard | 12 | Triple-join + aggregation filter |
+
+> **Automated runner execution budget:** `benchmark/models.yaml` sets `max_steps_per_episode: 5` as a hard cap across all tasks (so the automated runner allows at most 5 steps even where the environment's task definition permits 8, 10, or 12). That gives `3 × 6 × 5 = 90` maximum **logical model-step slots** — each logical step can perform up to 5 HTTP attempts under retry (`max_retries=5`), up to 450 HTTP requests worst-case. Each task also enforces a `timeout_seconds: 300` wall-clock timeout, and `runs_per_task` currently supports `1` (other values fail fast with a `ValueError`).
 
 Full task descriptions, grader design, and design decisions in
 [BENCHMARK_CARD.md](BENCHMARK_CARD.md).
@@ -322,20 +324,44 @@ The initial migration (`0001_initial_schema`) is safe for both fresh databases a
 
 ## Docker
 
+Production mode (`ENV=production`) **requires PostgreSQL via `DATABASE_URL`** and verifies
+that Alembic migrations are at `head` before serving traffic. Run migrations once as a
+deployment step before starting the server container:
+
 ```bash
+# 1. Build the image
 docker build -t sql-query-env .
-docker run -p 7860:7860 \
+
+# 2. Apply database migrations once against PostgreSQL (not per worker)
+docker run --rm \
   -e ENV=production \
+  -e DATABASE_URL="postgresql+psycopg2://USER:PASSWORD@HOST:5432/DATABASE" \
+  sql-query-env alembic upgrade head
+
+# 3. Start the production server
+docker run -d --name sqlbench -p 7860:7860 \
+  -e ENV=production \
+  -e DATABASE_URL="postgresql+psycopg2://USER:PASSWORD@HOST:5432/DATABASE" \
   -e SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')" \
   -e ALLOWED_ORIGINS="https://your-dashboard.example.com" \
   -e OPENROUTER_API_KEY="sk-or-v1-..." \
   sql-query-env
 ```
 
+> **Per-model keys:** You can also pass `GLM_FREE_API_KEY`, `NEMOTRON_FREE_API_KEY`, and
+> `GEMMA4_FREE_API_KEY` instead of (or alongside) `OPENROUTER_API_KEY`.
+>
+> **Local container without PostgreSQL:** Use `-e ENV=development` (omits the PostgreSQL
+> requirement and stores application state in container-local SQLite).
+>
+> **Verification note:** The Docker image build is verified; running the full
+> production container against a live PostgreSQL instance should be verified in your
+> target deployment environment (or via `docker-compose.postgres.yml` in CI).
+
 To bootstrap the first admin inside a running container:
 
 ```bash
-docker exec -it <container> python bootstrap_admin.py --username admin --email admin@example.com
+docker exec -it sqlbench python bootstrap_admin.py --username admin --email admin@example.com
 ```
 
 ---

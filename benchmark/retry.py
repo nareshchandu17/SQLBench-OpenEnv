@@ -159,6 +159,12 @@ def classify_http_error(status_code: int, response_text: str) -> ProviderError:
         return ProviderError(f"HTTP {status_code}: {response_text}")
 
 
+def _attach_metrics(error: Exception, metrics: RetryMetrics) -> Exception:
+    """Attach retry metrics to an exception so callers can inspect them on failure."""
+    error.retry_metrics = metrics  # type: ignore[attr-defined]
+    return error
+
+
 def execute_with_retry(
     api_call: Callable[[], requests.Response],
     config: Optional[RetryConfig] = None,
@@ -252,7 +258,7 @@ def execute_with_retry(
                     metrics.other_errors += 1
                 else:
                     metrics.other_errors += 1
-                raise error  # Re-raise the original error, don't wrap it
+                raise _attach_metrics(error, metrics)  # Re-raise the original error, don't wrap it
                 
         except requests.exceptions.Timeout as e:
             # Request timeout
@@ -305,17 +311,25 @@ def execute_with_retry(
         except json.JSONDecodeError as e:
             # Invalid JSON response
             metrics.other_errors += 1
-            raise InvalidResponseError(f"Malformed JSON response: {str(e)}")
+            raise _attach_metrics(
+                InvalidResponseError(f"Malformed JSON response: {str(e)}"),
+                metrics,
+            )
         
-        except (ProviderError, InvalidResponseError):
+        except (ProviderError, InvalidResponseError) as e:
             # ProviderError and InvalidResponseError subclasses (already handled, just re-raise)
+            if getattr(e, "retry_metrics", None) is None:
+                _attach_metrics(e, metrics)
             raise
     
     # All retries exhausted
     if last_error:
-        raise last_error
+        raise _attach_metrics(last_error, metrics)
     else:
-        raise ProviderError(f"Max retries ({config.max_retries}) exceeded for {caller_name}")
+        raise _attach_metrics(
+            ProviderError(f"Max retries ({config.max_retries}) exceeded for {caller_name}"),
+            metrics,
+        )
 
 
 def make_api_request(
@@ -357,10 +371,18 @@ def make_api_request(
         data = response.json()
 
         # Validate response structure
-        if "choices" not in data or not data["choices"]:
-            raise InvalidResponseError("Missing 'choices' in response")
-        if "message" not in data["choices"][0]:
-            raise InvalidResponseError("Missing 'message' in response choice")
+        if not isinstance(data, dict):
+            metrics.other_errors += 1
+            raise _attach_metrics(InvalidResponseError("Response JSON must be an object"), metrics)
+        if "choices" not in data or not isinstance(data["choices"], list) or not data["choices"]:
+            metrics.other_errors += 1
+            raise _attach_metrics(InvalidResponseError("Missing 'choices' in response"), metrics)
+        if not isinstance(data["choices"][0], dict) or "message" not in data["choices"][0]:
+            metrics.other_errors += 1
+            raise _attach_metrics(InvalidResponseError("Missing 'message' in response choice"), metrics)
+        if not isinstance(data["choices"][0]["message"], dict):
+            metrics.other_errors += 1
+            raise _attach_metrics(InvalidResponseError("Invalid 'message' object in response choice"), metrics)
 
         # Extract token usage if available (OpenAI/compatible format)
         token_usage = {
@@ -368,7 +390,7 @@ def make_api_request(
             "output_tokens": 0,
             "total_tokens": 0,
         }
-        if "usage" in data:
+        if isinstance(data.get("usage"), dict):
             usage = data["usage"]
             token_usage["input_tokens"] = usage.get("prompt_tokens", 0)
             token_usage["output_tokens"] = usage.get("completion_tokens", 0)
@@ -377,4 +399,5 @@ def make_api_request(
         return data, metrics, token_usage
 
     except json.JSONDecodeError as e:
-        raise InvalidResponseError(f"Malformed JSON response: {str(e)}")
+        metrics.other_errors += 1
+        raise _attach_metrics(InvalidResponseError(f"Malformed JSON response: {str(e)}"), metrics)
