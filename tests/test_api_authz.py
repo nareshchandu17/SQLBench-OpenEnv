@@ -225,6 +225,11 @@ def test_public_dashboard_loads_without_blocking_login_wall(client):
     assert "expected_result" not in html
 
 
+def test_detailed_run_history_requires_auth(client):
+    assert client.get("/api/runs").status_code == 401
+    assert client.get("/api/run/nonexistent/results").status_code == 401
+
+
 def test_public_leaderboard_and_tasks_no_auth_and_no_ground_truth(client):
     lb = client.get("/api/leaderboard")
     assert lb.status_code == 200
