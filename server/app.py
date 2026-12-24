@@ -318,6 +318,20 @@ def run_benchmark_background(job_id: str, owner_user_id: Optional[int] = None):
         runner._run_episode = tracked_run_episode
         results = runner.run()
 
+        # Provider/API failures are not valid benchmark outcomes. Persist their
+        # diagnostics, but never publish the run as a successful completion.
+        provider_failures = [
+            f"{model.model_name}/{task.task_id}: {'; '.join(task.api_errors)}"
+            for model in results
+            for task in model.task_results
+            if task.api_errors
+        ]
+        if provider_failures:
+            raise RuntimeError(
+                f"Benchmark had {len(provider_failures)} provider-failed task(s); "
+                "results are incomplete and cannot be marked completed."
+            )
+
         # Persist model performance aggregates and finalize the existing summary
         bp.save_model_performances_for_run(
             run_id=run_id,
@@ -3676,7 +3690,9 @@ async def get_persistent_leaderboard() -> Dict[str, Any]:
 
 
 @app.get("/api/runs", response_class=JSONResponse)
-async def get_benchmark_runs() -> Dict[str, Any]:
+async def get_benchmark_runs(
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
     Get list of all benchmark runs with summaries.
     """
@@ -3717,7 +3733,10 @@ async def get_benchmark_runs() -> Dict[str, Any]:
 
 
 @app.get("/api/run/{run_id}/results", response_class=JSONResponse)
-async def get_run_results(run_id: str) -> Dict[str, Any]:
+async def get_run_results(
+    run_id: str,
+    current_user: User = Depends(get_current_active_user),
+) -> Dict[str, Any]:
     """
     Get detailed results for a specific benchmark run.
     """
