@@ -1,6 +1,6 @@
 {
   "benchmark": "SQLBench-OpenEnv",
-  "timestamp": "2026-04-26T08:48:16.007905+00:00",
+  "timestamp": "2026-12-24T11:25:30.233458+00:00",
   "description": "Rate of each error category per model. Rates sum to 1.0 across all categories including success.",
   "categories": [
     "syntax_error",
@@ -12,44 +12,48 @@
     "success"
   ],
   "models": {
-    "ling-2-6-1t-free": {
-      "model_name": "Ling-2.6-1T (Free)",
+    "particle-1-free": {
+      "model_name": "Particle-1 (Free)",
       "error_rates": {
-        "syntax_error": 0.0,
+        "syntax_error": 0.167,
         "reference_error": 0.0,
         "join_error": 0.0,
         "aggregation_error": 0.0,
-        "logic_error": 1.0,
+        "logic_error": 0.0,
         "ordering_error": 0.0,
-        "success": 0.0
+        "success": 0.833
       },
       "total_attempts": 6
     },
-    "ling-2-6-flash-free": {
-      "model_name": "Ling-2.6-Flash (Free)",
+    "nemotron-3-5-lightning-free": {
+      "model_name": "Nemotron 3.5 Lightning (Free)",
       "error_rates": {
-        "syntax_error": 0.0,
+        "syntax_error": 0.333,
         "reference_error": 0.0,
         "join_error": 0.0,
         "aggregation_error": 0.0,
-        "logic_error": 1.0,
+        "logic_error": 0.0,
         "ordering_error": 0.0,
-        "success": 0.0
+        "success": 0.667
       },
       "total_attempts": 6
     },
-    "gemma-4-26b-a4b-free": {
+    "gemma-4-26b-free": {
       "model_name": "Gemma 4 26B A4B (Free)",
       "error_rates": {
         "syntax_error": 0.0,
         "reference_error": 0.0,
         "join_error": 0.0,
         "aggregation_error": 0.0,
-        "logic_error": 1.0,
+        "logic_error": 0.667,
         "ordering_error": 0.0,
-        "success": 0.0
+        "success": 0.333
       },
       "total_attempts": 6
     }
+  },
+  "global_error_rates": {
+    "syntax_error": 16.67,
+    "logic_error": 22.22
   }
 }

@@ -368,9 +368,17 @@ def run_benchmark_background(job_id: str, owner_user_id: Optional[int] = None):
         bp.finalize_benchmark_summary(run_id=run_id, status="completed")
         bp.update_job_progress(job_id, status="completed", completed_tasks=completed_count)
 
-        # Export JSON reports (secondary export; DB is source of truth)
-        from benchmark.report import generate_reports
-        generate_reports(results, OUTPUT_DIR)
+        # Export JSON reports (secondary export; DB is source of truth).
+        # Never fail a completed benchmark job solely because optional report export raised.
+        try:
+            from benchmark.report import generate_reports
+            generate_reports(results, OUTPUT_DIR)
+        except Exception as report_exc:
+            logger.warning(
+                "Benchmark job %s completed in DB, but report export failed: %s",
+                job_id,
+                sanitize_error_message(str(report_exc)),
+            )
 
     except Exception as e:
         sanitized_error = sanitize_error_message(str(e))
@@ -557,11 +565,15 @@ def generate_dashboard_html(
         for r in rankings
     ])
 
-    # Difficulty breakdown with safe access and value clamping
+    # Difficulty breakdown: average across models (not sum) so values stay in [0, 1]
     try:
-        difficulty_easy = sum(max(0.0, min(1.0, r.get("easy", 0.0))) for r in rankings) if rankings else 0.0
-        difficulty_medium = sum(max(0.0, min(1.0, r.get("medium", 0.0))) for r in rankings) if rankings else 0.0
-        difficulty_hard = sum(max(0.0, min(1.0, r.get("hard", 0.0))) for r in rankings) if rankings else 0.0
+        if rankings:
+            n_models = len(rankings)
+            difficulty_easy = sum(max(0.0, min(1.0, r.get("easy", 0.0))) for r in rankings) / n_models
+            difficulty_medium = sum(max(0.0, min(1.0, r.get("medium", 0.0))) for r in rankings) / n_models
+            difficulty_hard = sum(max(0.0, min(1.0, r.get("hard", 0.0))) for r in rankings) / n_models
+        else:
+            difficulty_easy = difficulty_medium = difficulty_hard = 0.0
     except (TypeError, ValueError):
         difficulty_easy = difficulty_medium = difficulty_hard = 0.0
 
@@ -617,9 +629,18 @@ def generate_dashboard_html(
             if not initials:
                 initials = model_id[:2].upper() if model_id else "M"
             
-            # Tasks solved info
-            tasks_solved_count = sum(1 for tr in entry.get('task_results', []) if tr.get('solved', False))
-            total_model_tasks = len(entry.get('task_results', []))
+            # Tasks solved info (supports both leaderboard.json/DB solved_count and task_results)
+            if "solved_count" in entry:
+                tasks_solved_count = int(entry.get("solved_count") or 0)
+            elif "tasks_solved" in entry:
+                tasks_solved_count = int(entry.get("tasks_solved") or 0)
+            else:
+                tasks_solved_count = sum(1 for tr in entry.get("task_results", []) if tr.get("solved", False))
+
+            if "total_tasks" in entry:
+                total_model_tasks = int(entry.get("total_tasks") or 0)
+            else:
+                total_model_tasks = len(entry.get("task_results", []))
             
             table_rows += f"""
             <tr>
@@ -855,10 +876,24 @@ def generate_dashboard_html(
         }}
         """
 
-    # Calculate KPI metrics for premium cards
+    # Calculate KPI metrics for premium cards (supports solved_count/total_tasks and task_results)
     avg_score = sum(max(0.0, min(1.0, r.get('average_score', r.get('average', 0.0)))) for r in rankings) / len(rankings) if rankings else 0.0
-    tasks_solved = sum(sum(1 for tr in r.get('task_results', []) if tr.get('solved', False)) for r in (leaderboard.get('models', []) if leaderboard else []))
-    total_tasks = len(rankings) * 6 if rankings else 0
+    tasks_solved = 0
+    total_tasks = 0
+    for r in rankings:
+        if "solved_count" in r:
+            tasks_solved += int(r.get("solved_count") or 0)
+        elif "tasks_solved" in r:
+            tasks_solved += int(r.get("tasks_solved") or 0)
+        else:
+            tasks_solved += sum(1 for tr in r.get("task_results", []) if tr.get("solved", False))
+
+        if "total_tasks" in r:
+            total_tasks += int(r.get("total_tasks") or 0)
+        elif r.get("task_results"):
+            total_tasks += len(r.get("task_results", []))
+        else:
+            total_tasks += 6
     success_rate = (tasks_solved / total_tasks * 100) if total_tasks > 0 else 0.0
     hard_accuracy = sum(max(0.0, min(1.0, r.get('hard', 0.0))) for r in rankings) / len(rankings) if rankings else 0.0
     

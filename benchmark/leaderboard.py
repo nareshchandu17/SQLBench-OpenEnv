@@ -32,7 +32,7 @@ def generate_leaderboard(
     # ── 1. Raw results ────────────────────────────────────────────────────────
     raw = {
         "benchmark": "SQLBench-OpenEnv",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "models": [],
     }
@@ -135,12 +135,24 @@ def generate_leaderboard(
         "categories": ERROR_CATEGORIES,
         "models": {},
     }
+    global_counts: Dict[str, int] = {}
+    global_total = 0
     for mr in results:
         taxonomy["models"][mr.model_id] = {
             "model_name": mr.model_name,
             "error_rates": mr.error_counts.to_dict(),
             "total_attempts": mr.error_counts.total,
         }
+        for tr in mr.task_results:
+            global_total += 1
+            if tr.error_category and tr.error_category != "success":
+                global_counts[tr.error_category] = global_counts.get(tr.error_category, 0) + 1
+
+    taxonomy["global_error_rates"] = (
+        {k: round((v / global_total) * 100.0, 2) for k, v in global_counts.items()}
+        if global_total > 0
+        else {}
+    )
 
     with open(f"{output_dir}/error_taxonomy.json", "w") as f:
         json.dump(taxonomy, f, indent=2)
@@ -167,12 +179,24 @@ def generate_error_taxonomy(
         "categories": ERROR_CATEGORIES,
         "models": {},
     }
+    global_counts: Dict[str, int] = {}
+    global_total = 0
     for mr in results:
         taxonomy["models"][mr.model_id] = {
             "model_name": mr.model_name,
             "error_rates": mr.error_counts.to_dict(),
             "total_attempts": mr.error_counts.total,
         }
+        for tr in mr.task_results:
+            global_total += 1
+            if tr.error_category and tr.error_category != "success":
+                global_counts[tr.error_category] = global_counts.get(tr.error_category, 0) + 1
+
+    taxonomy["global_error_rates"] = (
+        {k: round((v / global_total) * 100.0, 2) for k, v in global_counts.items()}
+        if global_total > 0
+        else {}
+    )
 
     try:
         with open(f"{output_dir}/error_taxonomy.json", "w") as f:

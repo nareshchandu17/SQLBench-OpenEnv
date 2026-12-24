@@ -6,13 +6,13 @@ This report analyzes SQL query error patterns to help model developers
 understand strengths, weaknesses, and areas for improvement.
 
 Benchmark: SQLBench-OpenEnv
-Timestamp: 2026-04-26T08:48:16.007905+00:00
+Timestamp: 2026-12-24T11:25:30.233458+00:00
 
 
 ======================================================================
 Model: Gemma 4 26B A4B (Free)
 ======================================================================
-Leaderboard Score:     0.023
+Leaderboard Score:     0.344
 Total Attempts:        6
 Primary Weakness:      logic_error
 
@@ -22,67 +22,69 @@ syntax_error         ░░░░░░░░░░░░░░░░░░░�
 reference_error      ░░░░░░░░░░░░░░░░░░░░   0.0%
 join_error           ░░░░░░░░░░░░░░░░░░░░   0.0%
 aggregation_error    ░░░░░░░░░░░░░░░░░░░░   0.0%
-logic_error          ████████████████████ 100.0%
+logic_error          █████████████░░░░░░░  66.7%
 ordering_error       ░░░░░░░░░░░░░░░░░░░░   0.0%
-success              ░░░░░░░░░░░░░░░░░░░░   0.0%
+success              ██████░░░░░░░░░░░░░░  33.3%
 
 Insight:
 ──────────────────────────────────────────────────────────────────────
-Model produces structurally valid but semantically incorrect queries (100% of failures). Needs better semantic understanding.
+Model produces structurally valid but semantically incorrect queries (67% of failures). Needs better semantic understanding.
 
 Recommendations:
 ──────────────────────────────────────────────────────────────────────
 • Focus on semantic SQL correctness beyond syntax
 
 ======================================================================
-Model: Ling-2.6-1T (Free)
+Model: Nemotron 3.5 Lightning (Free)
 ======================================================================
-Leaderboard Score:     0.023
+Leaderboard Score:     0.667
 Total Attempts:        6
-Primary Weakness:      logic_error
+Primary Weakness:      syntax_error
 
 Error Distribution:
 ──────────────────────────────────────────────────────────────────────
-syntax_error         ░░░░░░░░░░░░░░░░░░░░   0.0%
+syntax_error         ██████░░░░░░░░░░░░░░  33.3%
 reference_error      ░░░░░░░░░░░░░░░░░░░░   0.0%
 join_error           ░░░░░░░░░░░░░░░░░░░░   0.0%
 aggregation_error    ░░░░░░░░░░░░░░░░░░░░   0.0%
-logic_error          ████████████████████ 100.0%
+logic_error          ░░░░░░░░░░░░░░░░░░░░   0.0%
 ordering_error       ░░░░░░░░░░░░░░░░░░░░   0.0%
-success              ░░░░░░░░░░░░░░░░░░░░   0.0%
+success              █████████████░░░░░░░  66.7%
 
 Insight:
 ──────────────────────────────────────────────────────────────────────
-Model produces structurally valid but semantically incorrect queries (100% of failures). Needs better semantic understanding.
+Model struggles with SQL syntax (e.g., missing commas, invalid keywords). 33% of failures are syntax-related.
 
 Recommendations:
 ──────────────────────────────────────────────────────────────────────
-• Focus on semantic SQL correctness beyond syntax
+• Improve SQL syntax validation and error recovery
+• This model shows promise — consider using as baseline
 
 ======================================================================
-Model: Ling-2.6-Flash (Free)
+Model: Particle-1 (Free)
 ======================================================================
-Leaderboard Score:     0.023
+Leaderboard Score:     0.833
 Total Attempts:        6
-Primary Weakness:      logic_error
+Primary Weakness:      syntax_error
 
 Error Distribution:
 ──────────────────────────────────────────────────────────────────────
-syntax_error         ░░░░░░░░░░░░░░░░░░░░   0.0%
+syntax_error         ███░░░░░░░░░░░░░░░░░  16.7%
 reference_error      ░░░░░░░░░░░░░░░░░░░░   0.0%
 join_error           ░░░░░░░░░░░░░░░░░░░░   0.0%
 aggregation_error    ░░░░░░░░░░░░░░░░░░░░   0.0%
-logic_error          ████████████████████ 100.0%
+logic_error          ░░░░░░░░░░░░░░░░░░░░   0.0%
 ordering_error       ░░░░░░░░░░░░░░░░░░░░   0.0%
-success              ░░░░░░░░░░░░░░░░░░░░   0.0%
+success              ████████████████░░░░  83.3%
 
 Insight:
 ──────────────────────────────────────────────────────────────────────
-Model produces structurally valid but semantically incorrect queries (100% of failures). Needs better semantic understanding.
+Model struggles with SQL syntax (e.g., missing commas, invalid keywords). 17% of failures are syntax-related.
 
 Recommendations:
 ──────────────────────────────────────────────────────────────────────
-• Focus on semantic SQL correctness beyond syntax
+• Improve SQL syntax validation and error recovery
+• This model shows promise — consider using as baseline
 
 ======================================================================
 CROSS-MODEL COMPARATIVE ANALYSIS
@@ -90,11 +92,11 @@ CROSS-MODEL COMPARATIVE ANALYSIS
 
 Most Common Failure Modes (% of models affected):
 ──────────────────────────────────────────────────────────────────────
-logic_error               100.0% of models struggle here
+syntax_error               66.7% of models struggle here
+logic_error                33.3% of models struggle here
 
 Industry Insight:
 ──────────────────────────────────────────────────────────────────────
-• Semantic SQL understanding needs improvement across the board
 
 Recommendation for Deployment:
 ──────────────────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 # benchmark/models.yaml
 # SQLBench-OpenEnv model registry
-# All models accessed via OpenRouter (single API key, gateway pattern).
-# Ordered: frontier first, then open-weight for comparison.
+# All 3 models verified HTTP 200 OK on OpenRouter free tier (with per-model keys
+# falling back cleanly to OPENROUTER_API_KEY when unset).
 
 benchmark_name: "SQLBench-OpenEnv"
 version: "1.1.0"
@@ -9,29 +9,30 @@ description: >
   Evaluation of LLM capability on SQL correction and optimization tasks.
   Covers syntax repair, join logic, aggregation correctness, and query efficiency.
 
-# Global provider configuration (gateway pattern — one key for all models)
+# Global provider configuration (fallback gateway when per-model keys are unset)
 provider: "openrouter"
 api_key_env: "OPENROUTER_API_KEY"
 base_url: "https://openrouter.ai/api/v1"
 
 models:
-  # ── Frontier models ─────────────────────────────────────────────────────────
-  - id: "qwen2-5-coder-32b"
-    name: "Qwen2.5-Coder 32B"
-    model_string: "qwen/qwen-2.5-coder-32b-instruct"
+  - id: "particle-1-free"
+    name: "Particle-1 (Free)"
+    model_string: "particle-ai/particle-1:free"
+    api_key_env: "GLM_FREE_API_KEY"
     max_tokens: 512
     temperature: 0.1
 
-  - id: "gpt-4o-mini"
-    name: "GPT-4o-mini"
-    model_string: "openai/gpt-4o-mini"
+  - id: "nemotron-3-5-lightning-free"
+    name: "Nemotron 3.5 Lightning (Free)"
+    model_string: "nvidia/nemotron-3.5-lightning:free"
+    api_key_env: "NEMOTRON_FREE_API_KEY"
     max_tokens: 512
     temperature: 0.1
 
-  # ── Open-weight baseline ─────────────────────────────────────────────────────
-  - id: "ling-2-6-1t-free"
-    name: "Ling-2.6-1T (Free)"
-    model_string: "inclusionai/ling-2.6-1t:free"
+  - id: "gemma-4-26b-free"
+    name: "Gemma 4 26B A4B (Free)"
+    model_string: "google/gemma-4-26b-a4b-it:free"
+    api_key_env: "GEMMA4_FREE_API_KEY"
     max_tokens: 512
     temperature: 0.1
 
@@ -50,7 +51,7 @@ benchmark_tasks:
 
 # Evaluation settings
 settings:
-  max_steps_per_episode: 5     # 3 models × 6 tasks × 5 steps = 90 API calls
+  max_steps_per_episode: 5     # 3 models × 6 tasks × 5 steps = 90 API calls max
   runs_per_task: 1             # Increase to 3 for variance analysis
   seed: 42
   timeout_seconds: 300         # Per-task wall-clock timeout

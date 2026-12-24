@@ -177,30 +177,29 @@ class BenchmarkRunner:
         # Use global provider config from YAML
         self.api_base_url = api_base_url or self.config.get("base_url", "https://openrouter.ai/api/v1")
         
-        # Load global API key (gateway pattern)
-        # Priority: 1. Direct parameter, 2. Environment variable, 3. .env file
+        # Load global API key (fallback gateway pattern)
         api_key_env = self.config.get("api_key_env", "OPENROUTER_API_KEY")
-        
-        # Load API key from environment
         raw_key = os.environ.get(api_key_env, "")
-        
         self.default_api_key = api_key or raw_key.strip()
-        
-        # If still empty, try loading from .env as fallback
+
         if not self.default_api_key:
-            print("WARNING: ENV not loaded, trying .env fallback")
             from dotenv import load_dotenv
             load_dotenv()
             self.default_api_key = os.environ.get(api_key_env, "").strip()
-        
-        # SANITIZE API KEY - Add validation
-        if not self.default_api_key:
+
+        # Also check whether any per-model API key is configured
+        has_model_key = any(
+            bool(os.environ.get(m.get("api_key_env", ""), "").strip())
+            for m in self.config.get("models", [])
+            if m.get("api_key_env")
+        )
+
+        # Fail cleanly only when neither global nor any per-model key is configured.
+        # Never print any prefix, suffix, or length of credentials.
+        if not self.default_api_key and not has_model_key:
             raise ValueError(f"Missing required environment variable: {api_key_env}")
-        
-        if not self.default_api_key.startswith("sk-or-v1-"):
-            raise ValueError(f"Invalid OpenRouter API key format. Expected 'sk-or-v1-*', got: {self.default_api_key[:20]}...")
-        
-        print(f"[DEBUG] credential_configured=true (length: {len(self.default_api_key)})")
+
+        print("[DEBUG] credential_configured=true")
         # Don't create shared env — each thread will create its own
         # to avoid SQLite threading issues
         self.max_steps = self.config["settings"]["max_steps_per_episode"]
@@ -215,19 +214,23 @@ class BenchmarkRunner:
                 )
 
     def _make_client_config(self, model_cfg: Dict) -> Dict:
-        """Create HTTP client config using global gateway pattern."""
-        # Backward compatibility warning
-        if "api_key_env" in model_cfg:
-            print(f"      ⚠ Warning: Per-model API keys are deprecated. Using global gateway.")
-        
-        # All models use the same global API key (gateway pattern)
+        """
+        Create HTTP client config for a model.
+        Uses optional per-model `api_key_env` and `base_url` when set,
+        falling back cleanly to the global gateway key and base URL.
+        """
+        model_key_env = model_cfg.get("api_key_env")
+        model_key = os.environ.get(model_key_env, "").strip() if model_key_env else ""
+        resolved_key = model_key or self.default_api_key
+        resolved_base_url = model_cfg.get("base_url") or self.api_base_url
+
         return {
-            "base_url": self.api_base_url,
-            "api_key": self.default_api_key,
+            "base_url": resolved_base_url,
+            "api_key": resolved_key,
             "headers": {
-                "Authorization": f"Bearer {self.default_api_key}",
-                "Content-Type": "application/json"
-            }
+                "Authorization": f"Bearer {resolved_key}",
+                "Content-Type": "application/json",
+            },
         }
 
     def _run_episode(
@@ -242,137 +245,133 @@ class BenchmarkRunner:
         time.sleep(0.2)
         
         t0 = time.time()
-        # Create fresh environment for this thread to avoid SQLite threading issues
+        # Create fresh environment for this task and always close it in finally
         env = SQLQueryEnv(seed=self.seed)
-        obs = env.reset(
-            task_id=task_id,
-            seed=self.config["settings"]["seed"],
-        )
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-        episode_score = 0.0
-        total_reward = 0.0
-        solved = False
-        last_error = ""
-        last_result = []
-        last_query = obs.broken_query
-        steps = 0
-
-        api_errors = []
-        # Track token usage and error counts
-        total_input_tokens = 0
-        total_output_tokens = 0
-        total_tokens = 0
-        total_rate_limit_errors = 0
-        total_timeout_errors = 0
-        total_auth_errors = 0
-        total_provider_errors = 0
-        for step in range(self.max_steps):
-            # 1. Apply global throttling
-            throttle()
-            
-            messages.append({"role": "user", "content": build_user_prompt(obs)})
-
-            # 2. Make API call with new retry system
-            raw = ""
-            retry_config = RetryConfig(
-                max_retries=5,
-                base_delay=1.0,
-                max_delay=60.0,
-                exponential_base=2.0,
-                jitter_factor=0.1,
-                request_timeout=30.0,
-                respect_retry_after=True,
+        try:
+            obs = env.reset(
+                task_id=task_id,
+                seed=self.config["settings"]["seed"],
             )
-            
-            try:
-                payload = {
-                    "model": model_cfg["model_string"],
-                    "messages": messages,
-                    "max_tokens": model_cfg.get("max_tokens", 512),
-                    "temperature": model_cfg.get("temperature", 0.1),
-                }
-                
-                data, metrics, token_usage = make_api_request(
-                    url=f"{client_config['base_url']}/chat/completions",
-                    headers=client_config["headers"],
-                    payload=payload,
-                    config=retry_config,
-                    caller_name=model_cfg["name"],
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+            episode_score = 0.0
+            total_reward = 0.0
+            solved = False
+            last_error = ""
+            last_result = []
+            last_query = obs.broken_query
+            steps = 0
+
+            api_errors = []
+            # Track token usage and error counts
+            total_input_tokens = 0
+            total_output_tokens = 0
+            total_tokens = 0
+            total_rate_limit_errors = 0
+            total_timeout_errors = 0
+            total_auth_errors = 0
+            total_provider_errors = 0
+            for step in range(self.max_steps):
+                # 1. Apply global throttling
+                throttle()
+
+                messages.append({"role": "user", "content": build_user_prompt(obs)})
+
+                # 2. Make API call with retry system
+                raw = ""
+                retry_config = RetryConfig(
+                    max_retries=5,
+                    base_delay=1.0,
+                    max_delay=60.0,
+                    exponential_base=2.0,
+                    jitter_factor=0.1,
+                    request_timeout=30.0,
+                    respect_retry_after=True,
                 )
 
-                content = data["choices"][0]["message"].get("content")
-                if content is None:
-                    raw = ""
-                else:
-                    raw = str(content)
+                try:
+                    payload = {
+                        "model": model_cfg["model_string"],
+                        "messages": messages,
+                        "max_tokens": model_cfg.get("max_tokens", 512),
+                        "temperature": model_cfg.get("temperature", 0.1),
+                    }
 
-                # Track token usage
-                total_input_tokens += token_usage["input_tokens"]
-                total_output_tokens += token_usage["output_tokens"]
-                total_tokens += token_usage["total_tokens"]
+                    data, metrics, token_usage = make_api_request(
+                        url=f"{client_config['base_url']}/chat/completions",
+                        headers=client_config["headers"],
+                        payload=payload,
+                        config=retry_config,
+                        caller_name=model_cfg["name"],
+                    )
 
-                # Track error counts
-                total_rate_limit_errors += metrics.rate_limit_errors
-                total_timeout_errors += metrics.timeout_errors
-                total_auth_errors += metrics.authentication_errors
-                total_provider_errors += metrics.provider_unavailable_errors
+                    content = data["choices"][0]["message"].get("content")
+                    raw = "" if content is None else str(content)
 
-                # Log retry metrics if there were retries
-                if metrics.total_attempts > 1:
-                    print(f"  [METRICS] {model_cfg['name']} | Attempts: {metrics.total_attempts} | "
-                          f"Delay: {metrics.total_delay_seconds:.2f}s | "
-                          f"Errors: {metrics.rate_limit_errors} rate limit, "
-                          f"{metrics.timeout_errors} timeout, "
-                          f"{metrics.provider_unavailable_errors} unavailable")
-                
-            except RateLimitError as e:
-                # Rate limit exhaustion - mark as rate limited but continue
-                api_errors.append(f"Step {step+1}: Rate limited after max retries")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                print(f"[RATE_LIMITED] {model_cfg['name']} - Step {step+1} exhausted rate limits")
-            except AuthenticationError as e:
-                api_errors.append(f"Step {step+1}: Authentication failed - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                break
-            except BillingError as e:
-                api_errors.append(f"Step {step+1}: Billing error - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                break
-            except (TimeoutError, ProviderUnavailableError) as e:
-                api_errors.append(f"Step {step+1}: Provider error after retries - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                break
-            except (InvalidResponseError, ProviderError) as e:
-                api_errors.append(f"Step {step+1}: API error - {str(e)}")
-                raw = f"SELECT * FROM sqlite_master LIMIT 0"
-                break
+                    # Track token usage
+                    total_input_tokens += token_usage["input_tokens"]
+                    total_output_tokens += token_usage["output_tokens"]
+                    total_tokens += token_usage["total_tokens"]
 
-            sql = extract_sql(raw)
-            messages.append({"role": "assistant", "content": raw})
+                    # Track error counts
+                    total_rate_limit_errors += metrics.rate_limit_errors
+                    total_timeout_errors += metrics.timeout_errors
+                    total_auth_errors += metrics.authentication_errors
+                    total_provider_errors += metrics.provider_unavailable_errors
 
-            try:
-                action = SQLAction(query=sql)
-                obs, reward, done, info = env.step(action)
+                    if metrics.total_attempts > 1:
+                        print(f"  [METRICS] {model_cfg['name']} | Attempts: {metrics.total_attempts} | "
+                              f"Delay: {metrics.total_delay_seconds:.2f}s | "
+                              f"Errors: {metrics.rate_limit_errors} rate limit, "
+                              f"{metrics.timeout_errors} timeout, "
+                              f"{metrics.provider_unavailable_errors} unavailable")
 
-                # Safe dictionary access with fallbacks
-                total_reward += reward.value
-                episode_score = max(0.0, min(1.0, info.get("episode_score", 0.0)))
-                solved = info.get("solved", False)
-                last_error = obs.error_message
-            except Exception as e:
-                print(f"      Step {step+1} error: {e}")
-                # Graceful fallback: treat as failed step
-                episode_score = max(0.0, min(1.0, episode_score))
-                solved = False
-                last_error = f"Step error: {str(e)}"
-                continue
-            last_result = []  # not exposed directly but grader has it
-            last_query = sql
-            steps = step + 1
+                except RateLimitError:
+                    api_errors.append(f"Step {step+1}: Rate limited after max retries")
+                    raw = "SELECT * FROM sqlite_master LIMIT 0"
+                    print(f"[RATE_LIMITED] {model_cfg['name']} - Step {step+1} exhausted rate limits")
+                except AuthenticationError as e:
+                    api_errors.append(f"Step {step+1}: Authentication failed - {str(e)}")
+                    raw = "SELECT * FROM sqlite_master LIMIT 0"
+                    break
+                except BillingError as e:
+                    api_errors.append(f"Step {step+1}: Billing error - {str(e)}")
+                    raw = "SELECT * FROM sqlite_master LIMIT 0"
+                    break
+                except (TimeoutError, ProviderUnavailableError) as e:
+                    api_errors.append(f"Step {step+1}: Provider error after retries - {str(e)}")
+                    raw = "SELECT * FROM sqlite_master LIMIT 0"
+                    break
+                except (InvalidResponseError, ProviderError) as e:
+                    api_errors.append(f"Step {step+1}: API error - {str(e)}")
+                    raw = "SELECT * FROM sqlite_master LIMIT 0"
+                    break
 
-            if done:
-                break
+                sql = extract_sql(raw)
+                messages.append({"role": "assistant", "content": raw})
+
+                try:
+                    action = SQLAction(query=sql)
+                    obs, reward, done, info = env.step(action)
+
+                    total_reward += reward.value
+                    episode_score = max(0.0, min(1.0, info.get("episode_score", 0.0)))
+                    solved = info.get("solved", False)
+                    last_error = obs.error_message
+                except Exception as e:
+                    print(f"      Step {step+1} error: {e}")
+                    episode_score = max(0.0, min(1.0, episode_score))
+                    solved = False
+                    last_error = f"Step error: {str(e)}"
+                    continue
+                last_result = []  # not exposed directly but grader has it
+                last_query = sql
+                steps = step + 1
+
+                if done:
+                    break
+        finally:
+            env.close()
 
         # Classify the final-step error
         error_cat = classify_error(
@@ -526,19 +525,31 @@ class BenchmarkRunner:
                             print(f"      ⚠ API error: {err}")
 
                     except Exception as e:
-                        print(f" ERROR: {e}")
-                        model_result.task_results.append(TaskResult(
+                        error_msg = str(e)
+                        print(f" ERROR: {error_msg}")
+                        if "401" in error_msg or "402" in error_msg or "auth" in error_msg.lower():
+                            error_category = "api_error"
+                        elif "timeout" in error_msg.lower():
+                            error_category = "timeout_error"
+                        elif "rate" in error_msg.lower():
+                            error_category = "rate_limit_error"
+                        else:
+                            error_category = "runtime_error"
+
+                        tr = TaskResult(
                             task_id=task_id,
                             difficulty=difficulty,
                             episode_score=0.0,
                             steps_taken=0,
                             solved=False,
-                            error_category="syntax_error",
+                            error_category=error_category,
                             total_reward=0.0,
                             duration_seconds=0.0,
-                        ))
-                        results.append(model_result)
-                        return results
+                            api_errors=[error_msg],
+                        )
+                        model_result.task_results.append(tr)
+                        model_result.error_counts.add(error_category)
+                        continue
 
             results.append(model_result)
 

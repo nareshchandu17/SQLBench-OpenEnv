@@ -223,6 +223,20 @@ def test_public_dashboard_loads_without_blocking_login_wall(client):
     assert "ecommerce_supply_chain" in html
     assert "ground_truth_query" not in html
     assert "expected_result" not in html
+    # Regression: leaderboard & KPI must display real solved counts, not 0/0
+    import json
+    from pathlib import Path
+    lb = json.loads(
+        (Path(__file__).resolve().parent.parent / "benchmark_output" / "leaderboard.json").read_text(encoding="utf-8")
+    )
+    rankings = lb["rankings"]
+    total_solved = sum(row["solved_count"] for row in rankings)
+    total_tasks = sum(row["total_tasks"] for row in rankings)
+    assert total_solved > 0
+    for row in rankings:
+        assert f'{row["solved_count"]}/{row["total_tasks"]} tasks solved' in html
+    assert f"{total_solved}/{total_tasks}" in html
+    assert "0/0 tasks solved" not in html
 
 
 def test_public_leaderboard_and_tasks_no_auth_and_no_ground_truth(client):

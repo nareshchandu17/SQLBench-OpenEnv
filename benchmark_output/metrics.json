@@ -1,0 +1,183 @@
+{
+  "benchmark": "SQLBench-OpenEnv",
+  "timestamp": "2026-12-24T11:25:30.233458+00:00",
+  "models": {
+    "particle-1-free": {
+      "model_id": "particle-1-free",
+      "model_name": "Particle-1 (Free)",
+      "solve_metrics": {
+        "total_tasks": 6,
+        "solved_count": 5,
+        "solve_rate": 0.8333,
+        "solve_rate_ci_95": 0.2667
+      },
+      "score_metrics": {
+        "average_score": 0.8333,
+        "score_std": 0.4082,
+        "min_score": 0.0,
+        "max_score": 1.0,
+        "score_ci_95": 0.3267
+      },
+      "difficulty_metrics": {
+        "easy": {
+          "count": 2,
+          "accuracy": 1.0
+        },
+        "medium": {
+          "count": 2,
+          "accuracy": 1.0
+        },
+        "hard": {
+          "count": 2,
+          "accuracy": 0.5
+        }
+      },
+      "steps_metrics": {
+        "avg_steps": 2.17,
+        "median_steps": 1.5,
+        "max_steps": 5
+      },
+      "latency_metrics": {
+        "avg_latency": 16.183,
+        "p50_latency": 10.3,
+        "p95_latency": 35.65,
+        "max_latency": 37.9
+      },
+      "token_metrics": {
+        "total_input_tokens": 6318,
+        "total_output_tokens": 1735,
+        "total_tokens": 8053,
+        "avg_tokens_per_task": 1342.2
+      },
+      "cost_metrics": {
+        "total_cost_usd": 0.009788,
+        "avg_cost_per_task": 0.001631
+      },
+      "failure_metrics": {
+        "failure_rate": 0.1667,
+        "rate_limit_rate": 2.3333,
+        "timeout_rate": 0.0,
+        "auth_error_rate": 0.0,
+        "provider_error_rate": 0.0
+      }
+    },
+    "nemotron-3-5-lightning-free": {
+      "model_id": "nemotron-3-5-lightning-free",
+      "model_name": "Nemotron 3.5 Lightning (Free)",
+      "solve_metrics": {
+        "total_tasks": 6,
+        "solved_count": 4,
+        "solve_rate": 0.6667,
+        "solve_rate_ci_95": 0.3016
+      },
+      "score_metrics": {
+        "average_score": 0.6667,
+        "score_std": 0.5164,
+        "min_score": 0.0,
+        "max_score": 1.0,
+        "score_ci_95": 0.4132
+      },
+      "difficulty_metrics": {
+        "easy": {
+          "count": 2,
+          "accuracy": 1.0
+        },
+        "medium": {
+          "count": 2,
+          "accuracy": 1.0
+        },
+        "hard": {
+          "count": 2,
+          "accuracy": 0.0
+        }
+      },
+      "steps_metrics": {
+        "avg_steps": 2.83,
+        "median_steps": 2.5,
+        "max_steps": 5
+      },
+      "latency_metrics": {
+        "avg_latency": 32.633,
+        "p50_latency": 30.85,
+        "p95_latency": 58.5,
+        "max_latency": 59.9
+      },
+      "token_metrics": {
+        "total_input_tokens": 9961,
+        "total_output_tokens": 8270,
+        "total_tokens": 18231,
+        "avg_tokens_per_task": 3038.5
+      },
+      "cost_metrics": {
+        "total_cost_usd": 0.026501,
+        "avg_cost_per_task": 0.004417
+      },
+      "failure_metrics": {
+        "failure_rate": 0.3333,
+        "rate_limit_rate": 0.0,
+        "timeout_rate": 0.0,
+        "auth_error_rate": 0.0,
+        "provider_error_rate": 0.0
+      }
+    },
+    "gemma-4-26b-free": {
+      "model_id": "gemma-4-26b-free",
+      "model_name": "Gemma 4 26B A4B (Free)",
+      "solve_metrics": {
+        "total_tasks": 6,
+        "solved_count": 2,
+        "solve_rate": 0.3333,
+        "solve_rate_ci_95": 0.3016
+      },
+      "score_metrics": {
+        "average_score": 0.3437,
+        "score_std": 0.509,
+        "min_score": 0.0,
+        "max_score": 1.0,
+        "score_ci_95": 0.4073
+      },
+      "difficulty_metrics": {
+        "easy": {
+          "count": 2,
+          "accuracy": 0.0
+        },
+        "medium": {
+          "count": 2,
+          "accuracy": 0.5
+        },
+        "hard": {
+          "count": 2,
+          "accuracy": 0.5
+        }
+      },
+      "steps_metrics": {
+        "avg_steps": 4.17,
+        "median_steps": 5.0,
+        "max_steps": 5
+      },
+      "latency_metrics": {
+        "avg_latency": 69.917,
+        "p50_latency": 85.2,
+        "p95_latency": 86.025,
+        "max_latency": 86.1
+      },
+      "token_metrics": {
+        "total_input_tokens": 1116,
+        "total_output_tokens": 119,
+        "total_tokens": 1235,
+        "avg_tokens_per_task": 205.8
+      },
+      "cost_metrics": {
+        "total_cost_usd": 0.001354,
+        "avg_cost_per_task": 0.000226
+      },
+      "failure_metrics": {
+        "failure_rate": 0.6667,
+        "rate_limit_rate": 1.0,
+        "timeout_rate": 0.0,
+        "auth_error_rate": 0.0,
+        "provider_error_rate": 0.0
+      }
+    }
+  }
+}
